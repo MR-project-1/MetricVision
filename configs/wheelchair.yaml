@@ -1,18 +1,20 @@
-# Base configuration for our RealSense D455 wheelchair sequences (stereo IR, emitter OFF); upgrades off.
-# configs/final_wheelchair.yaml switches every upgrade on.
-# Sequences start and end at the same marked spot: summary.json reports loop_closure_error_m/_pct (FTE).
-# Run: uv run metricvision run configs/wheelchair.yaml --dataset-root /data/wheelchair/lab_01 --run-name base
+# Wheelchair rig (two RealSense colour cameras, 640x480 @ 15 Hz, ~0.42 m baseline, no HW sync), ROS 2 bags.
+# Run: uv run metricvision run configs/wheelchair.yaml --dataset-root ros_bags/run_01 --pipeline sparse
 output_dir: results  # Results go to results/<dataset tag>/<matcher>/.
 max_frames: null  # null = process every frame.
-pipeline: sparse  # "sparse": stereo front end + rigid-rig VO (the method); "dense": ORB/SIFT + SGBM keyframe VO (baseline only).
+pipeline: dense  # "dense": matcher + SGBM keyframe VO; "sparse": stereo_frontend + frame-to-frame VO (override with --pipeline).
 
 dataset:
-  name: stereo_folder  # Folder written by scripts/extract_rosbag.py (left/, right/, calib.yaml).
+  name: rosbag_stereo  # Pairs + rectifies the two cameras; /odom (wheel odometry) is the reference.
   params:
-    root: /data/wheelchair/lab_01  # One recorded sequence.
-    calib: null  # null = <root>/calib.yaml (ChArUco from scripts/calibrate_charuco.py, or factory_calib.yaml).
-    already_rectified: false  # true only with the factory calibration of the rectified IR streams and zero distortion.
-    stride: 1  # 2 = use 15 of 30 Hz.
+    root: ros_bags/run_01  # Bag folder (metadata.yaml + .db3).
+    calibration: configs/wheelchair/rig_640x480.yaml  # Recorded bags (offline). The live node uses rig_640x480_live.yaml (vo_params.yaml).
+    left_topic: /cam1/cam1/color/image_raw  # cam1 is the LEFT camera in the optical frame.
+    right_topic: /cam2/cam2/color/image_raw
+    odom_topic: /odom  # Wheel odometry, interpolated at image times.
+    max_pair_dt_s: 0.035  # Cameras are not synchronised (median offset ~23 ms); drop worse pairs.
+    alpha: 0.0  # Rectification: valid pixels only.
+    clahe: true  # Equalise local contrast: the two RealSense units expose independently (+60-230% stereo matches).
 
 matcher:
   name: orb  # Front end under test; override with --matcher sift.
@@ -25,47 +27,43 @@ stereo_frontend:  # Used when pipeline is sparse: FAST + ORB stereo matching, KL
   name: fast_orb_klt
   params:
     max_features: 1500  # Target number of tracked stereo pairs.
-    replenish_fraction: 0.7  # Re-detect when tracks drop below this fraction of max_features (runtime knob).
-    fast_threshold: 10  # FAST corner threshold (lower for low-texture indoor corridors).
+    fast_threshold: 10  # FAST corner threshold (low-texture indoor scenes).
     circular_tolerance_px: 1.0  # Closing error allowed in the circular check.
-    epipolar_tolerance_px: 1.5  # Row difference allowed between left and right.
-    stereo_matcher: orb  # orb (descriptor + ratio test) | klt (sub-pixel KLT along the epipolar line, L->R->L checked).
-    corner_score: fast  # fast | min_eig (Shi-Tomasi score: better-conditioned KLT windows).
-    fast_threshold_min: null  # e.g. 5: low-threshold FAST top-up in grid cells the main threshold leaves empty.
+    epipolar_tolerance_px: 2.0  # Row difference allowed between left and right (unsynchronised rig).
+    max_disparity: 256.0  # fx*B is about 222 px*m: depths down to ~0.9 m.
+
+prior_depth:  # Monocular metric depth network: windowed-BA priors (--depth-prior) and mono VO (--pipeline dense --depth depth_anything_v2).
+  name: depth_anything_v2  # Depth Anything V2 metric head; needs `uv sync --extra learned`.
+  params:
+    variant: indoor  # indoor (Hypersim, <= 20 m) or outdoor (Virtual KITTI 2, <= 80 m).
+    size: small  # ~25M parameters, fp16: well under 1 GB of VRAM.
+    input_size: 392  # Short side of the network input (multiple of 14).
+    max_depth: 20.0  # Ignore predictions beyond this.
 
 depth:
   name: sgbm  # Fixed stereo depth source.
   params:
-    num_disparities: 96  # fx*B is about 48 px*m, so this covers depths down to ~0.5 m.
+    num_disparities: 192  # fx*B is about 222 px*m, so this covers depths down to ~1.2 m.
     block_size: 5  # Matching window.
-    min_depth: 0.5  # Ignore anything closer (metres).
-    max_depth: 20.0  # Machine hall and Vicon room are well within this.
+    min_depth: 1.2  # Matches the disparity range above.
+    max_depth: 20.0  # Indoor corridors and labs.
 
 odometry:
   essential_threshold_px: 1.0  # Inlier threshold for the front-end quality metric.
   stereo_sigma_px: 0.5  # Pixel/disparity noise for triangulation covariance (weights the LM).
   sparse_point_anchor: fused  # Sparse only: previous (frame-to-frame) | birth (keep first 3D) | fused (inverse-covariance fusion).
-  anchor_param: xyz  # Birth/fused anchors: xyz (Gaussian world point) | inverse_depth (1-D fusion on the birth ray).
-  anchor_pose_inflation: false  # Add the LM pose covariance to new point observations (stops over-confident anchors).
-  noise_model: fixed  # fixed (stereo_sigma_px) | adaptive (re-estimated from whitened LM residuals).
-  max_depth_baselines: 0  # Depth gate for pose estimation in baselines (0 = off; heuristic baseline for covariance weighting).
-  realign_every: 0  # Re-align tracks >= realign_min_age frames old against their birth template every N frames (0 = off; 5 is a good value).
-  rig_mode: rigid  # rigid (one pose, both images) | independent (per-camera PnP, implied extrinsic logged) | averaged (SE(3) mean).
-  pose_method: pnp  # pnp (rig LM) | umeyama3d | mahalanobis3d | soft  (alternative estimators on the same RANSAC inliers).
-  ba_window: 0  # Sliding-window bundle adjustment over this many keyframes (0 = off; 5-7 typical).
-  ba_keyframe_every: 3  # Keyframe every N frames...
-  ba_min_translation_m: 0.3  # ...or after this much motion (wheelchair, indoor).
-  ba_solver: numpy  # numpy (own Schur LM) | gtsam (GTSAM factor graph, GenericStereoFactor3D; --extra industrial).
-  ba_gauge: fix  # gtsam: fix (oldest keyframe constant) | prior (tied to its marginal: approximate marginalisation).
+  window_size: 0  # Sparse only: sliding-window BA keyframes (e.g. 5 with --window 5); 0 disables.
+  window_keyframe_interval: 3  # A BA keyframe every this many frames.
+  depth_prior: false  # Sparse only: gated monocular depth priors in the BA (--depth-prior).
+  depth_prior_rel_sigma: 0.1  # Prior std as a fraction of depth.
+  depth_prior_scale_align: true  # Rescale network depth to the stereo scale per keyframe.
   pnp:
     reprojection_error_px: 2.0  # PnP RANSAC inlier threshold.
     iterations: 200  # PnP RANSAC iterations.
     min_inliers: 15  # Below this, the frame counts as a tracking failure.
     refine: lm  # none | opencv (cv2.solvePnPRefineLM) | lm (covariance-weighted rigid-rig LM, analytic Jacobians).
-    ransac: opencv  # opencv (solvePnPRansac, left image) | stereo (AP3P + MSAC on the (u_l, v_l, u_r) rig residual) | colmap_rig (pycolmap GP3P LO-RANSAC).
-    lm_pixel_sigma: null  # null = share stereo_sigma_px (one noise model); 1.0 reproduces the mid-report runs.
   keyframe:
     min_inliers: 100  # New keyframe when inliers drop below this.
     max_translation_m: 0.5  # ...or after this much motion (indoor scale).
-    max_rotation_deg: 10.0  # ...or this much rotation (drones rotate quickly).
-    max_frames: 20  # ...or this many frames (1 s at 20 Hz).
+    max_rotation_deg: 10.0  # ...or this much rotation.
+    max_frames: 15  # ...or this many frames (1 s at 15 Hz).

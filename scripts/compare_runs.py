@@ -1,107 +1,100 @@
-"""Paired statistical comparison of runs against a reference run (Wilcoxon signed-rank + block-bootstrap CI).
+"""Paired statistical comparison of two VO configurations (baseline A vs candidate B).
 
-KITTI: paired samples are the devkit segments (start frame, length), errors in % (translation) and deg/100 m
-(rotation). Other datasets: paired samples are 1-second relative translation errors at each ground-truth-associated
-frame (blocks of 1 s for the bootstrap).
+Each run folder is a ``metricvision run`` output (``trajectory.tum`` + ``reference.tum``). Pass the same sequences
+in the same order for A and B; errors are paired per pose (ATE after alignment), per 1 s window (RPE) and, with
+``--kitti-poses``, per devkit segment (t_rel). Per-sequence and pooled results are printed and written as JSON.
 
 Usage:
-    uv run python scripts/compare_runs.py --results results_abl --reference abl_ref \
-        --config "configs/kitti.yaml:$KITTI_ROOT" --config "configs/euroc.yaml:$EUROC_ROOT" --out docs_abl/tables
-Writes stats_<tag>.md and stats_<tag>.json (negative mean difference = better than the reference).
+    uv run python scripts/compare_runs.py \
+        --a results/kitti_00/numpy_ba results/kitti_05/numpy_ba \
+        --b results/kitti_00/gtsam_ba results/kitti_05/gtsam_ba \
+        --label-a "NumPy BA" --label-b "GTSAM BA" --out results/compare_ba.json
+    # KITTI segments: add --kitti-poses ~/datasets/kitti/poses (sequence id taken from the folder name, kitti_XX)
 """
 
 from __future__ import annotations  # Postponed evaluation of type hints.
 
 import argparse  # CLI.
 import json  # Output.
-from functools import partial  # Bound sample collectors.
+import re  # Sequence id from the folder name.
 from pathlib import Path  # Paths.
 
 import numpy as np  # Arrays.
-from evo.core import sync  # Association.
-from evo.tools import file_interface  # TUM reader.
 
-from metricvision.config import ExperimentConfig  # Dataset construction.
-from metricvision.core.geometry import invert_pose  # Poses.
-from metricvision.datasets import DATASETS  # Registry.
-from metricvision.evaluation.kitti_metrics import kitti_segment_error_list, load_kitti_poses  # Devkit.
+from metricvision.evaluation.kitti_metrics import kitti_segment_error_list, load_kitti_poses  # Devkit segments.
+from metricvision.evaluation.live_report import read_tum  # TUM reader.
 from metricvision.evaluation.statistics import paired_comparison  # Tests.
-from metricvision.evaluation.trajectory_metrics import _to_evo  # Trajectory conversion.
+from metricvision.evaluation.trajectory_metrics import ate_errors, rpe_over_time  # Per-pose errors.
+from metricvision.evaluation.writers import sanitise_for_json  # NaN-safe JSON.
 
 
-def _kitti_samples(run_dir: Path, gt_poses: list) -> dict[tuple[int, int], tuple[float, float]]:
-    """Per-segment devkit errors keyed by (first frame, length)."""
-    est = load_kitti_poses(run_dir / "trajectory.kitti")
-    segs = kitti_segment_error_list(est, gt_poses[: len(est)])
-    return {(f, length): (100.0 * t, 100.0 * np.degrees(r)) for f, length, t, r in segs}
+def _paired_by_time(ta: np.ndarray, ea: np.ndarray, tb: np.ndarray, eb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Keep the timestamps both runs have."""
+    common, ia, ib = np.intersect1d(np.round(ta, 4), np.round(tb, 4), return_indices=True)
+    return ea[ia], eb[ib]
 
 
-def _rpe1s_samples(run_dir: Path, gt) -> dict[int, tuple[float, float]]:  # noqa: ANN001
-    """1-second relative errors keyed by the ground-truth timestamp (in ms)."""
-    est = file_interface.read_tum_trajectory_file(str(run_dir / "trajectory.tum"))
-    ref, est = sync.associate_trajectories(_to_evo(gt), est, max_diff=0.01)
-    n = max(1, int(round(1.0 / float(np.median(np.diff(ref.timestamps))))))
-    out = {}
-    for i in range(ref.num_poses - n):
-        d_gt = invert_pose(ref.poses_se3[i]) @ ref.poses_se3[i + n]
-        d_est = invert_pose(est.poses_se3[i]) @ est.poses_se3[i + n]
-        e = invert_pose(d_est) @ d_gt
-        angle = np.degrees(np.arccos(np.clip(0.5 * (np.trace(e[:3, :3]) - 1.0), -1.0, 1.0)))
-        out[int(round(ref.timestamps[i] * 1000))] = (float(np.linalg.norm(e[:3, 3])), float(angle))
-    return out
+def _rpe_pairs(run: Path, trajectory: str) -> tuple[np.ndarray, np.ndarray]:
+    """Per-window RPE errors with the start timestamp of each window."""
+    est, ref = read_tum(run / trajectory), read_tum(run / "reference.tum")
+    _, _, errors = rpe_over_time(est, ref, 1.0)
+    return np.asarray(est.timestamps[: len(errors)]), errors
 
 
 def main() -> None:
-    """Compare every run with the reference."""
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--results", type=Path, default=Path("results"))
-    parser.add_argument("--reference", required=True, help="reference run folder name")
-    parser.add_argument("--config", action="append", default=[], help="<config.yaml>:<dataset root>")
-    parser.add_argument("--out", type=Path, default=Path("docs/tables"))
+    """Run the comparison."""
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--a", nargs="+", type=Path, required=True, help="Baseline run folders.")
+    parser.add_argument("--b", nargs="+", type=Path, required=True, help="Candidate run folders (same sequences, same order).")
+    parser.add_argument("--label-a", default="A")
+    parser.add_argument("--label-b", default="B")
+    parser.add_argument("--trajectory", default="trajectory.tum", help="Trajectory file in each folder (e.g. trajectory_loop.tum).")
+    parser.add_argument("--trajectory-b", help="Trajectory file for B if different (e.g. compare VO vs its loop-closed output).")
+    parser.add_argument("--kitti-poses", type=Path, help="KITTI poses/ folder: adds paired devkit segment errors.")
+    parser.add_argument("--block", type=int, default=20, help="Block length (pairs) for bootstrap and block means.")
+    parser.add_argument("--out", type=Path, help="JSON output.")
     args = parser.parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
-    for spec in args.config:
-        config_path, _, root = spec.partition(":")
-        config = ExperimentConfig.from_yaml(config_path).with_overrides(dataset_root=root or None)
-        dataset = DATASETS.create(config.dataset.name, **config.dataset.params)
-        tag, gt = dataset.tag, dataset.ground_truth()
-        folder = args.results / tag
-        if gt is None or not (folder / args.reference).is_dir():
-            print(f"skipping {tag}: no ground truth or no reference run")
-            continue
-        kitti = tag.startswith("kitti")
-        gt_poses = load_kitti_poses(Path(root) / "poses" / f"{tag.split('_')[1]}.txt") if kitti else None
-        collect = partial(_kitti_samples, gt_poses=gt_poses) if kitti else partial(_rpe1s_samples, gt=gt)
-        reference = collect(folder / args.reference)
-        unit = ("t_rel [%]", "r_rel [deg/100m]") if kitti else ("RPE_1s trans [m]", "RPE_1s rot [deg]")
-        rows = []
-        for run_dir in sorted(p for p in folder.iterdir() if (p / "summary.json").is_file() and p.name != args.reference):
-            samples = collect(run_dir)
-            keys = sorted(set(reference) & set(samples))
-            if not keys:
-                continue
-            blocks = np.array([k[0] if kitti else k // 1000 for k in keys])
-            row = {"run": run_dir.name, "samples": len(keys)}
-            for col, name in enumerate(("translation", "rotation")):
-                a = np.array([reference[k][col] for k in keys])
-                b = np.array([samples[k][col] for k in keys])
-                row[name] = paired_comparison(a, b, blocks).to_dict()
-            rows.append(row)
-        (args.out / f"stats_{tag}.json").write_text(json.dumps({"reference": args.reference, "units": unit, "rows": rows}, indent=2))
-        lines = [
-            f"### {tag}: paired comparison against `{args.reference}` (negative = better; 95 % block-bootstrap CI; Wilcoxon p)",
-            "",
-            f"| Run | {unit[0]} ref | run | diff [95 % CI] | p | win | {unit[1]} diff [95 % CI] | p |",
-            "|---|---|---|---|---|---|---|---|",
-        ]
-        for r in rows:
-            t, q = r["translation"], r["rotation"]
-            lines.append(
-                f"| {r['run']} | {t['mean_a']:.4g} | {t['mean_b']:.4g} | {t['mean_diff']:+.3g} [{t['ci_low']:+.3g}, {t['ci_high']:+.3g}] | "
-                f"{t['p_value']:.2g} | {100 * t['win_rate']:.0f} % | {q['mean_diff']:+.3g} [{q['ci_low']:+.3g}, {q['ci_high']:+.3g}] | {q['p_value']:.2g} |"
-            )
-        (args.out / f"stats_{tag}.md").write_text("\n".join(lines) + "\n")
-        print("\n".join(lines))
+    if len(args.a) != len(args.b):
+        parser.error("--a and --b need the same number of runs")
+    traj_b = args.trajectory_b or args.trajectory
+    pooled: dict[str, tuple[list, list]] = {"ate_m": ([], []), "rpe_1s_m": ([], []), "kitti_t_rel_pct": ([], [])}
+    report: dict[str, dict] = {"per_sequence": {}, "pooled": {}, "labels": {"a": args.label_a, "b": args.label_b}}
+    for run_a, run_b in zip(args.a, args.b, strict=True):
+        ref = read_tum(run_a / "reference.tum")
+        ta, ea = ate_errors(read_tum(run_a / args.trajectory), ref)
+        tb, eb = ate_errors(read_tum(run_b / traj_b), read_tum(run_b / "reference.tum"))
+        seq: dict[str, dict] = {}
+        pa, pb = _paired_by_time(ta, ea, tb, eb)
+        seq["ate_m"] = paired_comparison(pa, pb, args.block).to_dict()
+        pooled["ate_m"][0].append(pa), pooled["ate_m"][1].append(pb)
+        (ra_t, ra), (rb_t, rb) = _rpe_pairs(run_a, args.trajectory), _rpe_pairs(run_b, traj_b)
+        pa, pb = _paired_by_time(ra_t, ra, rb_t, rb)
+        if pa.size >= 4:
+            seq["rpe_1s_m"] = paired_comparison(pa, pb, args.block).to_dict()
+            pooled["rpe_1s_m"][0].append(pa), pooled["rpe_1s_m"][1].append(pb)
+        match = re.search(r"kitti_(\d{2})", str(run_a))
+        if args.kitti_poses and match:
+            gt = load_kitti_poses(args.kitti_poses / f"{match.group(1)}.txt")
+            ka = load_kitti_poses(run_a / args.trajectory.replace(".tum", ".kitti"))
+            kb = load_kitti_poses(run_b / traj_b.replace(".tum", ".kitti"))
+            n = min(len(gt), len(ka), len(kb))
+            _, sa, _ = kitti_segment_error_list(ka[:n], gt[:n])
+            _, sb, _ = kitti_segment_error_list(kb[:n], gt[:n])
+            if sa.size >= 4:
+                seq["kitti_t_rel_pct"] = paired_comparison(sa, sb, max(1, args.block // 5)).to_dict()
+                pooled["kitti_t_rel_pct"][0].append(sa), pooled["kitti_t_rel_pct"][1].append(sb)
+        report["per_sequence"][str(run_a.parent.name)] = seq
+    for metric, (xa, xb) in pooled.items():
+        if xa:
+            report["pooled"][metric] = paired_comparison(np.concatenate(xa), np.concatenate(xb), args.block).to_dict()
+    print(f"{'sequence':<16}{'metric':<18}{args.label_a:>12}{args.label_b:>12}{'diff [95% CI]':>32}{'p':>9}  sig")
+    rows = [(k, m, v) for k, seq in report["per_sequence"].items() for m, v in seq.items()] + [("POOLED", m, v) for m, v in report["pooled"].items()]
+    for name, metric, v in rows:
+        ci = f"{v['mean_diff']:+.4f} [{v['ci_low']:+.4f}, {v['ci_high']:+.4f}]"
+        print(f"{name:<16}{metric:<18}{v['mean_a']:>12.4f}{v['mean_b']:>12.4f}{ci:>32}{v['p_value']:>9.3g}  {'*' if v['significant'] else ''}")
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(sanitise_for_json(report), indent=2))
 
 
 if __name__ == "__main__":

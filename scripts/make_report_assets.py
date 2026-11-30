@@ -42,43 +42,19 @@ LABELS = {  # Human-readable run names (fallback: the folder name).
     "sparse_birth_lm": "Sparse birth anchors, rig-LM",
     "sparse_fused_opencv": "Sparse fused anchors, OpenCV-LM",
     "sparse_fused_lm": "Sparse fused anchors, rig-LM (proposed)",
-    "abl_ref": "Ablation ref: fused, rig-LM, shared noise",
-    "abl_mono": "- right-image residuals",
-    "abl_nocov": "- covariance weighting",
-    "abl_nocov_gate40": "- covariance weighting + 40B depth gate",
-    "abl_nohuber": "- Huber kernel",
-    "abl_sigma1": "LM noise 1 px (mid-report)",
-    "abl_independent": "Independent L/R poses (12 DoF)",
-    "abl_averaged": "Averaged L/R poses",
-    "abl_ransac_stereo": "+ stereo AP3P-MSAC RANSAC",
-    "abl_invdepth": "+ inverse-depth anchors",
-    "abl_inflate": "+ pose-uncertainty inflation",
-    "abl_invdepth_inflate": "+ inverse depth + inflation",
-    "abl_adaptive": "+ adaptive noise model",
-    "abl_realign5": "+ birth-template re-alignment",
-    "abl_klt_stereo": "+ KLT stereo matching",
-    "full": "Full proposal",
-    "full_recalib": "Full proposal, recalibrated KITTI",
-    "abl_f2f": "Frame-to-frame (no anchors), rig-LM",
-    "abl_ba5": "+ sliding-window BA (5 KF)",
-    "abl_ba7": "+ sliding-window BA (7 KF)",
-    "abl_ba5_gtsam": "+ sliding-window BA (5 KF, GTSAM)",
-    "abl_ba5_gtsam_prior": "+ sliding-window BA (5 KF, GTSAM, marginal prior)",
-    "abl_ransac_colmap": "+ COLMAP rig RANSAC (GP3P)",
-    "abl_umeyama3d": "3D-3D Umeyama (same inliers)",
-    "abl_mahalanobis3d": "3D-3D Mahalanobis (same inliers)",
-    "abl_soft": "SOFT-style R/t decoupling (same inliers)",
-    "abl_replenish050": "Replenish below 50 % of tracks",
-    "abl_replenish035": "Replenish below 35 % of tracks",
-    "final": "Final configuration",
-    "ext_libviso2": "libviso2 (external)",
-    "ext_orbslam3": "ORB-SLAM3 stereo VO (external)",
-    "ext_basalt": "Basalt VO (external)",
+    "dense_orb_lm_mono": "Mono metric VO: ORB + DA-V2 depth (left only)",
+    "sparse_fused_lm_ba5": "Sparse fused + windowed BA (5 KF)",
+    "sparse_fused_lm_ba5_prior": "Sparse fused + windowed BA + mono depth priors",
 }
 ORDER = list(LABELS)  # Table/legend order.
 KEY_RUNS = ("dense_orb_lm", "sparse_f2f_lm", "sparse_fused_lm")  # Uncluttered comparison panel.
-_PALETTE = ["#9e9e9e", "#1f77b4", "#17becf", "#ffbb78", "#ff7f0e", "#d62728", "#9467bd", "#8c564b", "#2ca02c"]  # Mid-report runs.
-COLOURS = {run: (_PALETTE[i] if i < len(_PALETTE) else plt.get_cmap("tab20")(i - len(_PALETTE))) for i, run in enumerate(ORDER)}  # noqa: E501  # One colour per method in every plot.
+COLOURS = dict(
+    zip(
+        ORDER,
+        ["#9e9e9e", "#1f77b4", "#17becf", "#ffbb78", "#ff7f0e", "#d62728", "#9467bd", "#8c564b", "#2ca02c", "#e377c2", "#bcbd22", "#000080"],
+        strict=True,
+    )
+)  # One colour per method in every plot.
 
 
 def _colour(run: str) -> str | None:
@@ -121,15 +97,18 @@ def _label(run: str) -> str:
     return LABELS.get(run, run)  # Fallback to the folder name.
 
 
-def _runs(dataset_dir: Path) -> list[Path]:
+def _runs(dataset_dir: Path, only: list[str] | None = None) -> list[Path]:
     """List run folders in report order.
 
     Args:
         dataset_dir: ``results/<dataset>``.
+        only: If given, just these runs, in this order.
 
     Returns:
         Run folders that contain a summary.
     """
+    if only:  # Explicit selection.
+        return [dataset_dir / name for name in only if (dataset_dir / name / "summary.json").is_file()]  # Given order.
     runs = [p for p in dataset_dir.iterdir() if (p / "summary.json").is_file()]  # Completed runs only.
     return sorted(runs, key=lambda p: (ORDER.index(p.name) if p.name in ORDER else len(ORDER), p.name))  # Known runs first.
 
@@ -186,13 +165,13 @@ def _table(rows: list[dict[str, Any]], kitti: bool) -> tuple[str, str]:
     Returns:
         (markdown, latex).
     """
-    head = ["Method", "ATE RMSE [m]", "RPE trans [m]", "RPE rot [deg]", "RPE 1s trans [m]", "ANEES"]  # Common columns.
+    head = ["Method", "ATE RMSE [m]", "RPE trans [m]", "RPE rot [deg]"]  # Common columns.
     if kitti:  # Devkit columns.
         head += ["t_rel [%]", "r_rel [deg/100m]"]
     head += ["Fail", "Inliers", "Time [ms]", "FPS"]  # Robustness and runtime.
     body = []  # Table rows.
     for r in rows:  # One run per row.
-        cells = [_label(r["run"]), _fmt(r["ate"], 3), _fmt(r["rpe_t"], 4), _fmt(r["rpe_r"], 3), _fmt(r.get("rpe_1s"), 4), _fmt(r.get("anees"), 2)]  # Accuracy, consistency.
+        cells = [_label(r["run"]), _fmt(r["ate"], 3), _fmt(r["rpe_t"], 4), _fmt(r["rpe_r"], 3)]  # Accuracy.
         if kitti:
             cells += [_fmt(r.get("t_rel"), 2), _fmt(r.get("r_rel"), 3)]  # Devkit.
         cells += [str(r["fail"]), _fmt(r["inliers"], 0), _fmt(r["ms"], 1), _fmt(r["fps"], 1)]  # Robustness and runtime.
@@ -271,6 +250,8 @@ def main() -> None:
     parser.add_argument("--results", type=Path, default=Path("results"))  # Results root.
     parser.add_argument("--out", type=Path, default=Path("docs"))  # Output root.
     parser.add_argument("--config", action="append", default=[], help="<config.yaml>:<dataset root>, once per dataset.")  # Datasets.
+    parser.add_argument("--runs", nargs="+", help="Only these runs, in this order (default: all).")  # Selection.
+    parser.add_argument("--key-runs", nargs="+", help="Runs shown in the uncluttered trajectory panel.")  # Key panel.
     args = parser.parse_args()  # Parse.
     (args.out / "figures").mkdir(parents=True, exist_ok=True)  # Figure folder.
     (args.out / "tables").mkdir(parents=True, exist_ok=True)  # Table folder.
@@ -298,7 +279,8 @@ def main() -> None:
         fig_frames, ax_frames = plt.subplots(2, 1, figsize=(8, 5), sharex=True)  # Per-frame stats.
         fig_ape, ax_ape = plt.subplots(figsize=(8, 3.4))  # Position error along the trajectory.
         timing: list[tuple[str, float, float, float, float]] = []  # (run, match, pose, depth, other) mean ms.
-        for run_dir in _runs(dataset_dir):  # Every run.
+        key_runs = tuple(args.key_runs) if args.key_runs else KEY_RUNS  # Key panel selection.
+        for run_dir in _runs(dataset_dir, args.runs):  # Selected runs.
             summary = json.loads((run_dir / "summary.json").read_text())  # Aggregates.
             errors = summary.get("errors") or {}  # Accuracy.
             row = {  # Table row.
@@ -311,8 +293,6 @@ def main() -> None:
                 "ms": summary["mean_total_ms"],
                 "fps": summary["fps"],
                 "frames": summary["num_frames"],
-                "rpe_1s": errors.get("rpe_1s_trans_rmse_m"),
-                "anees": (summary.get("consistency") or {}).get("anees"),
             }
             estimate = file_interface.read_tum_trajectory_file(str(run_dir / "trajectory.tum"))  # Body-frame estimate.
             ref, est = sync.associate_trajectories(_to_evo(gt), estimate, max_diff=0.01)  # Associate.
@@ -321,7 +301,7 @@ def main() -> None:
             xyz = aligned.positions_xyz  # Aligned positions.
             colour = _colour(run_dir.name)  # Method colour.
             ax_traj.plot(xyz[:, plane[0]], xyz[:, plane[1]], lw=1.0, color=colour, label=_label(run_dir.name))  # Estimate.
-            if run_dir.name in KEY_RUNS:  # Key methods also in the uncluttered panel and the height plot.
+            if run_dir.name in key_runs:  # Key methods also in the uncluttered panel and the height plot.
                 ax_key.plot(xyz[:, plane[0]], xyz[:, plane[1]], lw=1.6, color=colour, label=_label(run_dir.name))  # Estimate.
                 ax_height.plot(ref.timestamps - gt.timestamps[0], up[1] * xyz[:, up[0]], lw=1.2, color=colour, label=_label(run_dir.name))  # Height.
             travelled = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(ref.positions_xyz, axis=0), axis=1))])  # Ground-truth distance.

@@ -1,31 +1,32 @@
-"""Sliding-window bundle adjustment with GTSAM (industrial-standard factor-graph back end).
+"""Sliding-window rigid-rig bundle adjustment solved with GTSAM (``odometry.window_solver: gtsam``).
 
-Same window, keyframe policy and landmark store as ``backend.window_ba.SlidingWindowBA`` (it subclasses it), but the
-optimisation is a GTSAM factor graph:
+Solves exactly the same ``WindowBAProblem`` as the NumPy solver in ``window_ba.py``:
 
-* ``GenericStereoFactor3D``: its measurement is ``StereoPoint2(u_L, u_R, v)``, exactly our 3-D rigid-rig residual
-  (u_L, v_L, u_R) with a single row coordinate, so the model is identical to the per-frame LM and the NumPy BA;
-* a Huber robust noise model with the shared pixel sigma;
-* gauge: the oldest keyframe is either held fixed (``gauge: fix``) or tied to its previous marginal covariance by a
-  prior (``gauge: prior``), which approximates marginalising the keyframes that left the window instead of treating
-  the oldest pose as perfect;
-* ``gtsam.Marginals`` gives the covariance of the newest keyframe, so the pose covariance used for consistency (NEES)
-  and pose inflation is the one of the bundle-adjusted solution.
+* stereo factors: ``GenericStereoFactor3D`` measures ``StereoPoint2(u_l, u_r, v)``, i.e. the same 3-D rigid-rig
+  residual (u_l, v_l, u_r) with one row coordinate, so the model is identical to the per-frame LM;
+* monocular depth priors: a 1-D ``CustomFactor`` r = (z(T_k P_j) - d*) / sigma* (same residual as ``window_ba``);
+* every factor uses a Huber noise model with the same threshold;
+* gauge: the fixed keyframes are held constant (``NonlinearEqualityPose3``), or, with ``gauge_prior``, the oldest
+  keyframe is tied to its previous marginal covariance by a ``PriorFactorPose3`` (approximate marginalisation of
+  the keyframes that left the window instead of treating the oldest pose as perfect).
 
-GTSAM is optional (``uv sync --extra industrial``); the NumPy solver remains the default and the reference.
+After the solve, ``gtsam.Marginals`` gives every keyframe's pose covariance (returned for the next window's prior).
+GTSAM is optional: ``uv sync --extra factorgraph`` (or ``pip install gtsam``).
 """
 
 from __future__ import annotations  # Postponed evaluation of type hints.
 
+from dataclasses import dataclass  # Result container.
+
 import numpy as np  # Arrays.
 
-from metricvision.backend.window_ba import CHI2_STEREO_99, BAResult, SlidingWindowBA, WindowBAConfig  # Window logic.
-from metricvision.core.geometry import invert_pose  # Poses.
+from metricvision.backend.window_ba import WindowBAConfig, WindowBAProblem, WindowBAResult, _linearise  # Shared problem and residuals.
+from metricvision.core.geometry import invert_pose  # Rigid inverse.
 from metricvision.core.types import FloatArray  # Shared types.
 
 
-def _require_gtsam():  # noqa: ANN202
-    """Import GTSAM with a helpful error.
+def require_gtsam():  # noqa: ANN201
+    """Import GTSAM or explain how to install it.
 
     Returns:
         The gtsam module.
@@ -35,128 +36,104 @@ def _require_gtsam():  # noqa: ANN202
     """
     try:
         import gtsam  # noqa: PLC0415  # Optional dependency.
-    except ImportError as error:  # pragma: no cover - depends on the environment.
-        raise ImportError("odometry.ba_solver=gtsam needs GTSAM: `uv sync --extra industrial` (or pip install gtsam)") from error
+    except ImportError as error:  # pragma: no cover - environment dependent.
+        raise ImportError("GTSAM is needed here: `uv sync --extra factorgraph` (or `pip install gtsam`)") from error
     return gtsam
 
 
-def gtsam_to_ours(covariance: FloatArray) -> FloatArray:
-    """Convert a GTSAM Pose3 marginal (T_world_cam, right perturbation, order [rot, trans]) to our convention.
+@dataclass(frozen=True)
+class GtsamWindowResult:
+    """GTSAM solve plus marginals.
 
-    Ours: left perturbation of T_cam_world, order [trans, rot]. Since T_cw' = exp(d) T_cw  <=>  T_wc' = T_wc exp(-d),
-    the GTSAM tangent vector is -(phi, rho): the covariance is the same matrix with its blocks swapped.
+    Attributes:
+        result: Same fields as the NumPy solver (poses, points, costs, iterations, inlier flags).
+        marginals: (K, 6, 6) GTSAM marginal covariance of every keyframe pose (T_world,cam tangent, order
+            [rotation, translation]); NaN where it could not be computed.
+    """
+
+    result: WindowBAResult  # Shared result type.
+    marginals: FloatArray  # Pose covariances.
+
+
+def windowed_ba_gtsam(
+    problem: WindowBAProblem,
+    camera_matrix: FloatArray,
+    baseline: float,
+    config: WindowBAConfig | None = None,
+    gauge_prior: FloatArray | None = None,
+) -> GtsamWindowResult:
+    """Solve one window with GTSAM Levenberg-Marquardt.
 
     Args:
-        covariance: 6x6 GTSAM marginal.
+        problem: Keyframes, landmarks, stereo observations and depth priors.
+        camera_matrix: 3x3 rectified intrinsics.
+        baseline: Stereo baseline in metres.
+        config: BA settings (iterations, pixel sigma, Huber threshold, chi^2 test).
+        gauge_prior: Optional 6x6 GTSAM marginal of the oldest keyframe: a prior replaces its equality constraint.
 
     Returns:
-        6x6 covariance of (rho, phi).
+        Optimised poses and landmarks (T_cam,world, world points) and the keyframe marginals.
     """
-    order = [3, 4, 5, 0, 1, 2]
-    return covariance[np.ix_(order, order)]
+    gtsam = require_gtsam()
+    config = config or WindowBAConfig()
+    k = camera_matrix
+    calibration = gtsam.Cal3_S2Stereo(float(k[0, 0]), float(k[1, 1]), 0.0, float(k[0, 2]), float(k[1, 2]), float(baseline))
+    huber = gtsam.noiseModel.mEstimator.Huber.Create(config.huber_delta)
+    stereo_noise = gtsam.noiseModel.Robust.Create(huber, gtsam.noiseModel.Isotropic.Sigma(3, config.pixel_sigma))
+    x = [gtsam.symbol("x", i) for i in range(len(problem.poses))]
+    p = [gtsam.symbol("p", i) for i in range(len(problem.points))]
+    graph, values = gtsam.NonlinearFactorGraph(), gtsam.Values()
+    for kf, j, (u_l, v_l, u_r) in zip(problem.obs_keyframe.tolist(), problem.obs_point.tolist(), problem.obs_pixels, strict=True):
+        graph.add(gtsam.GenericStereoFactor3D(gtsam.StereoPoint2(float(u_l), float(u_r), float(v_l)), stereo_noise, x[kf], p[j], calibration))
 
+    def depth_error(depth: float):  # noqa: ANN202
+        """1-D depth-prior residual z(T_k P_j) - d* (sigma applied by the noise model)."""
 
-def ours_to_gtsam(covariance: FloatArray) -> FloatArray:
-    """Inverse of ``gtsam_to_ours`` (the block swap is its own inverse).
+        def error(this, values, jacobians):  # noqa: ANN001, ANN202
+            pose = values.atPose3(this.keys()[0])
+            point = values.atPoint3(this.keys()[1])
+            h_pose, h_point = np.zeros((3, 6), order="F"), np.zeros((3, 3), order="F")
+            local = pose.transformTo(point, h_pose, h_point)  # Point in the camera, with Jacobians.
+            if jacobians is not None:
+                jacobians[0] = h_pose[2:3, :]
+                jacobians[1] = h_point[2:3, :]
+            return np.array([local[2] - depth])
 
-    Args:
-        covariance: 6x6 covariance of (rho, phi).
+        return error
 
-    Returns:
-        6x6 GTSAM marginal.
-    """
-    return gtsam_to_ours(covariance)
-
-
-class GtsamWindowBA(SlidingWindowBA):
-    """Sliding-window BA solved with GTSAM (Levenberg-Marquardt on a stereo factor graph)."""
-
-    def __init__(self, config: WindowBAConfig, camera_matrix: FloatArray, baseline: float, gauge: str = "fix") -> None:
-        """Create an empty window.
-
-        Args:
-            config: Settings.
-            camera_matrix: 3x3 rectified intrinsics.
-            baseline: Stereo baseline in metres.
-            gauge: ``fix`` (oldest keyframe constant) or ``prior`` (oldest keyframe tied to its previous marginal).
-
-        Raises:
-            ValueError: If the gauge mode is unknown.
-        """
-        super().__init__(config, camera_matrix, baseline)
-        if gauge not in ("fix", "prior"):
-            raise ValueError(f"gauge must be 'fix' or 'prior', got '{gauge}'")
-        self._gtsam = _require_gtsam()
-        self._gauge = gauge
-        k = camera_matrix
-        self._calibration = self._gtsam.Cal3_S2Stereo(float(k[0, 0]), float(k[1, 1]), 0.0, float(k[0, 2]), float(k[1, 2]), float(baseline))
-        self._marginals: dict[int, FloatArray] = {}  # frame index -> GTSAM marginal of that keyframe's pose.
-
-    def reset(self) -> None:
-        """Forget everything."""
-        super().reset()
-        if hasattr(self, "_marginals"):
-            self._marginals.clear()
-
-    def optimise(self, sigma: float) -> BAResult | None:
-        """Build the factor graph of the window and solve it.
-
-        Args:
-            sigma: Pixel noise (shared noise model).
-
-        Returns:
-            The result (``newest_covariance`` is set as a side effect), or None when the window is too small.
-        """
-        gtsam = self._gtsam
-        self.newest_covariance = None
-        if len(self._keyframes) < 2:
-            return None
-        landmark_ids, slots, lms, obs = self._problem()
-        if landmark_ids.size < 6:
-            return None
-        pose_key = [gtsam.symbol("x", i) for i in range(len(self._keyframes))]
-        point_key = [gtsam.symbol("l", i) for i in range(len(landmark_ids))]
-        huber = gtsam.noiseModel.mEstimator.Huber.Create(self._config.huber_delta)
-        noise = gtsam.noiseModel.Robust.Create(huber, gtsam.noiseModel.Isotropic.Sigma(3, sigma))
-        graph, values = gtsam.NonlinearFactorGraph(), gtsam.Values()
-        for slot, landmark, (u_l, v_l, u_r) in zip(slots.tolist(), lms.tolist(), obs, strict=True):
-            graph.add(gtsam.GenericStereoFactor3D(gtsam.StereoPoint2(u_l, u_r, v_l), noise, pose_key[slot], point_key[landmark], self._calibration))
-        for slot, kf in enumerate(self._keyframes):
-            values.insert(pose_key[slot], gtsam.Pose3(invert_pose(kf.camera_from_world)))  # GTSAM poses are T_world_cam.
-        for index, tid in enumerate(landmark_ids.tolist()):
-            values.insert(point_key[index], gtsam.Point3(*self.landmarks[int(tid)]))
-        oldest = self._keyframes[0]
-        oldest_pose = gtsam.Pose3(invert_pose(oldest.camera_from_world))
-        prior_cov = self._marginals.get(oldest.frame_index) if self._gauge == "prior" else None
-        if prior_cov is not None and np.isfinite(prior_cov).all():  # Approximate marginalisation.
-            graph.add(gtsam.PriorFactorPose3(pose_key[0], oldest_pose, gtsam.noiseModel.Gaussian.Covariance(prior_cov + 1e-12 * np.eye(6))))
-        else:  # Classic gauge: oldest keyframe fixed.
-            graph.add(gtsam.NonlinearEqualityPose3(pose_key[0], oldest_pose))
-        params = gtsam.LevenbergMarquardtParams()
-        params.setMaxIterations(self._config.iterations)
-        optimizer = gtsam.LevenbergMarquardtOptimizer(graph, values, params)
-        initial_cost = float(graph.error(values))
-        try:
-            result = optimizer.optimize()
-        except RuntimeError:  # Indeterminant system (e.g. a degenerate landmark).
-            return None
-        final_cost = float(graph.error(result))
-        for slot, kf in enumerate(self._keyframes):  # Write back.
-            kf.camera_from_world = invert_pose(result.atPose3(pose_key[slot]).matrix())
-        points = np.stack([np.asarray(result.atPoint3(point_key[i])) for i in range(len(landmark_ids))])
-        for tid, point in zip(landmark_ids.tolist(), points, strict=True):
-            self.landmarks[tid] = point
-        try:  # Marginal covariances of the keyframes (gauge prior next time; NEES of the newest).
-            marginals = gtsam.Marginals(graph, result)
-            for slot, kf in enumerate(self._keyframes):
-                self._marginals[kf.frame_index] = np.asarray(marginals.marginalCovariance(pose_key[slot]))
-            self.newest_covariance = gtsam_to_ours(self._marginals[self._keyframes[-1].frame_index])
-        except RuntimeError:
-            self.newest_covariance = None
-        live = {kf.frame_index for kf in self._keyframes}
-        for frame in [f for f in self._marginals if f not in live]:
-            del self._marginals[frame]
-        _, _, _, _, sq = self._linearise([kf.camera_from_world for kf in self._keyframes], points, slots, lms, obs, sigma)
-        newest = slots == len(self._keyframes) - 1
-        outliers = np.unique(landmark_ids[lms[newest & (sq > CHI2_STEREO_99)]])
-        return BAResult(initial_cost, final_cost, int(optimizer.iterations()), len(landmark_ids), len(slots), outliers)
+    for kf, j, depth, sigma in zip(
+        problem.prior_keyframe.tolist(), problem.prior_point.tolist(), problem.prior_depth.tolist(), problem.prior_sigma.tolist(), strict=True
+    ):
+        noise = gtsam.noiseModel.Robust.Create(huber, gtsam.noiseModel.Isotropic.Sigma(1, float(sigma)))
+        graph.add(gtsam.CustomFactor(noise, [x[kf], p[j]], depth_error(float(depth))))
+    for i, pose in enumerate(problem.poses):
+        values.insert(x[i], gtsam.Pose3(invert_pose(pose)))  # GTSAM poses are T_world,cam.
+    for j, point in enumerate(problem.points):
+        values.insert(p[j], gtsam.Point3(*point))
+    for i in np.flatnonzero(problem.fixed).tolist():  # Gauge.
+        pose = gtsam.Pose3(invert_pose(problem.poses[i]))
+        if i == 0 and gauge_prior is not None and np.isfinite(gauge_prior).all():
+            graph.add(gtsam.PriorFactorPose3(x[i], pose, gtsam.noiseModel.Gaussian.Covariance(gauge_prior + 1e-12 * np.eye(6))))
+        else:
+            graph.add(gtsam.NonlinearEqualityPose3(x[i], pose))
+    params = gtsam.LevenbergMarquardtParams()
+    params.setMaxIterations(config.max_iterations)
+    params.setlambdaInitial(config.initial_lambda)
+    optimizer = gtsam.LevenbergMarquardtOptimizer(graph, values, params)
+    initial_cost = float(graph.error(values))
+    try:
+        solution = optimizer.optimize()
+    except RuntimeError:  # Indeterminant system: keep the input.
+        solution = values
+    poses = np.array([invert_pose(solution.atPose3(x[i]).matrix()) for i in range(len(problem.poses))])
+    points = np.array([np.asarray(solution.atPoint3(p[j])) for j in range(len(problem.points))]).reshape(-1, 3)
+    marginals = np.full((len(problem.poses), 6, 6), np.nan)
+    try:
+        marginal = gtsam.Marginals(graph, solution)
+        for i in range(len(problem.poses)):
+            marginals[i] = marginal.marginalCovariance(x[i])
+    except RuntimeError:
+        pass
+    _, _, chi2 = _linearise(problem, poses, points, camera_matrix, baseline, config)  # Same inlier test as the NumPy solver.
+    result = WindowBAResult(poses, points, initial_cost, float(graph.error(solution)), int(optimizer.iterations()), chi2 < config.inlier_chi2)
+    return GtsamWindowResult(result, marginals)

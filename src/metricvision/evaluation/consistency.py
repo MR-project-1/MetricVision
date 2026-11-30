@@ -1,162 +1,146 @@
-"""Statistical consistency of the predicted pose uncertainty (RQ2): NEES / ANEES against ground truth.
+"""Estimator consistency: normalised estimation error squared (NEES) of the frame-to-frame pose.
 
-The LM covariance describes the uncertainty of the current pose *given* the landmarks, i.e. of the motion relative to
-the previous frame. The consistency test therefore uses the relative motion: with the left perturbation
-T_cur_world <- exp(delta^) T_cur_world and the previous pose taken as known, the frame-to-frame motion
-T_cur_prev = T_cur_world T_world_prev is perturbed by the same delta, so
-
-    delta_k = log( T_cur_prev^est (T_cur_prev^gt)^-1 ),   NEES_k = delta_k^T Sigma_k^-1 delta_k  ~ chi^2(6).
-
-A consistent estimator has mean NEES ~ 6 (ANEES ~ 1 per degree of freedom); larger means over-confident.
+For frame k the LM reports a 6x6 covariance Sigma_k of T_k = T_cam_k,world (left perturbation, [rho, phi]).
+Holding the previous estimate fixed, the true current pose is T_rel_true * T_{k-1}, so the error is
+delta_k = log(T_rel_est * T_rel_true^-1) and NEES_k = delta_k^T Sigma_k^-1 delta_k.
+A consistent estimator gives mean NEES = 6 (chi^2 with 6 dof); much larger means overconfident covariances.
+The LM covariance treats the map as known (up to the propagated point covariance), so it is a lower bound and
+the NEES is mainly useful to compare configurations (e.g. pixel noise settings, covariance weighting on/off).
 """
 
 from __future__ import annotations  # Postponed evaluation of type hints.
 
-from collections.abc import Sequence  # Inputs.
 from dataclasses import asdict, dataclass  # Result container.
 
-import cv2  # Rotation vectors.
-import numpy as np  # Maths.
+import numpy as np  # Arrays.
+from scipy.stats import chi2  # Bounds.
 
 from metricvision.core.geometry import invert_pose  # Rigid inverse.
 from metricvision.core.types import FloatArray, Trajectory  # Shared types.
 
-CHI2_6_95 = 12.592  # 95 % quantile of chi^2(6).
+
+def se3_log(pose: FloatArray) -> FloatArray:
+    """Logarithm of a rigid transform, translation first (inverse of ``core.geometry.se3_exp``).
+
+    Args:
+        pose: 4x4 rigid transform.
+
+    Returns:
+        6-vector (rho, phi).
+    """
+    rotation, translation = pose[:3, :3], pose[:3, 3]
+    cos = np.clip(0.5 * (np.trace(rotation) - 1.0), -1.0, 1.0)
+    theta = float(np.arccos(cos))
+    if theta < 1e-8:
+        phi = 0.5 * np.array([rotation[2, 1] - rotation[1, 2], rotation[0, 2] - rotation[2, 0], rotation[1, 0] - rotation[0, 1]])
+    else:
+        phi = (
+            theta
+            / (2.0 * np.sin(theta))
+            * np.array([rotation[2, 1] - rotation[1, 2], rotation[0, 2] - rotation[2, 0], rotation[1, 0] - rotation[0, 1]])
+        )
+    hat = np.array([[0, -phi[2], phi[1]], [phi[2], 0, -phi[0]], [-phi[1], phi[0], 0]])
+    if theta < 1e-8:
+        v_inv = np.eye(3) - 0.5 * hat
+    else:
+        v_inv = np.eye(3) - 0.5 * hat + (1.0 / theta**2) * (1.0 - theta * np.sin(theta) / (2.0 * (1.0 - np.cos(theta)))) * hat @ hat
+    return np.concatenate([v_inv @ translation, phi])
 
 
 @dataclass(frozen=True)
-class Consistency:
+class ConsistencyStats:
     """NEES summary.
 
     Attributes:
-        mean_nees: Mean NEES over evaluated frames (ideal 6).
-        median_nees: Median NEES (ideal 5.35).
-        anees: Mean NEES per degree of freedom (ideal 1).
-        frac_above_95: Fraction of frames above the chi^2(6) 95 % quantile (ideal 0.05).
-        num_frames: Frames evaluated.
+        mean_nees: Mean NEES (6 for a consistent estimator).
+        median_nees: Median NEES (chi^2_6 median is 5.35).
+        fraction_in_95: Fraction of frames inside the two-sided 95% chi^2_6 interval (0.95 when consistent).
+        num_frames: Frames with a covariance and ground truth.
     """
 
     mean_nees: float
     median_nees: float
-    anees: float
-    frac_above_95: float
+    fraction_in_95: float
     num_frames: int
 
     def to_dict(self) -> dict[str, float | int]:
-        """Return a plain dictionary.
+        """Plain dictionary.
 
         Returns:
-            Fields.
+            Field name -> value mapping.
         """
         return asdict(self)
 
 
-def relative_nees(
-    estimate: Trajectory, reference: Trajectory, covariances: Sequence[FloatArray | None], max_time_diff_s: float = 0.01
-) -> tuple[Consistency, FloatArray]:
-    """NEES of each frame-to-frame motion.
+def frame_to_frame_nees(
+    estimate: Trajectory, reference: Trajectory, covariances: dict[float, FloatArray], max_time_diff_s: float = 0.01
+) -> tuple[ConsistencyStats, FloatArray]:
+    """NEES of every frame-to-frame step that has a covariance.
 
     Args:
-        estimate: Estimated T_world_cam (camera frame), one pose per frame.
-        reference: Ground truth T_world_cam in the same camera frame.
-        covariances: Per-frame 6x6 covariance (translation first) of the left perturbation of T_cam_world, or None.
+        estimate: Estimated camera trajectory (T_world,cam per frame; same camera frame as the reference).
+        reference: Ground-truth camera trajectory.
+        covariances: Timestamp -> 6x6 covariance of the estimate at that frame.
         max_time_diff_s: Timestamp association tolerance.
 
     Returns:
-        Summary and the per-frame NEES (NaN where not evaluated).
+        The summary and the per-frame NEES values.
     """
     ref_t = np.asarray(reference.timestamps)
-    nees = np.full(len(estimate), np.nan)
-    if ref_t.size == 0:
-        return Consistency(float("nan"), float("nan"), float("nan"), float("nan"), 0), nees
-    order = np.argsort(ref_t)
-    ref_t = ref_t[order]
-
-    def lookup(t: float) -> FloatArray | None:
-        """Ground-truth pose closest in time."""
-        i = int(np.clip(np.searchsorted(ref_t, t), 1, len(ref_t) - 1)) if len(ref_t) > 1 else 0
-        j = i - 1 if len(ref_t) > 1 and abs(ref_t[i - 1] - t) < abs(ref_t[i] - t) else i
-        return reference.poses[order[j]] if abs(ref_t[j] - t) <= max_time_diff_s else None
-
+    values = []
     for k in range(1, len(estimate)):
-        cov = covariances[k] if k < len(covariances) else None
-        if cov is None or not np.isfinite(cov).all():
+        t = estimate.timestamps[k]
+        cov = covariances.get(t)
+        if cov is None:
             continue
-        gt_prev, gt_cur = lookup(estimate.timestamps[k - 1]), lookup(estimate.timestamps[k])
-        if gt_prev is None or gt_cur is None:
+        i, j = (int(np.argmin(np.abs(ref_t - x))) for x in (estimate.timestamps[k - 1], t))
+        if abs(ref_t[i] - estimate.timestamps[k - 1]) > max_time_diff_s or abs(ref_t[j] - t) > max_time_diff_s or i == j:
             continue
-        rel_est = invert_pose(estimate.poses[k]) @ estimate.poses[k - 1]  # T_cur_prev.
-        rel_gt = invert_pose(gt_cur) @ gt_prev
-        delta = rel_est @ invert_pose(rel_gt)  # exp(delta^) ~ this.
-        rvec, _ = cv2.Rodrigues(delta[:3, :3])
-        err = np.concatenate([delta[:3, 3], rvec.ravel()])  # (rho, phi) to first order.
+        rel_true = invert_pose(reference.poses[j]) @ reference.poses[i]  # T_cam_k,cam_k-1 (true).
+        rel_est = invert_pose(estimate.poses[k]) @ estimate.poses[k - 1]
+        delta = se3_log(rel_est @ invert_pose(rel_true))
         try:
-            nees[k] = float(err @ np.linalg.solve(cov, err))
+            values.append(float(delta @ np.linalg.solve(cov, delta)))
         except np.linalg.LinAlgError:
             continue
-    valid = nees[np.isfinite(nees)]
-    if valid.size == 0:
-        return Consistency(float("nan"), float("nan"), float("nan"), float("nan"), 0), nees
-    return (
-        Consistency(
-            mean_nees=float(np.mean(valid)),
-            median_nees=float(np.median(valid)),
-            anees=float(np.mean(valid) / 6.0),
-            frac_above_95=float(np.mean(valid > CHI2_6_95)),
-            num_frames=int(valid.size),
-        ),
-        nees,
-    )
+    nees = np.asarray(values)
+    if nees.size == 0:
+        return ConsistencyStats(float("nan"), float("nan"), float("nan"), 0), nees
+    lo, hi = chi2.ppf(0.025, 6), chi2.ppf(0.975, 6)
+    return ConsistencyStats(float(nees.mean()), float(np.median(nees)), float(((nees > lo) & (nees < hi)).mean()), int(nees.size)), nees
 
 
 def window_nees(
-    records: Sequence[tuple[int, int, FloatArray, FloatArray, FloatArray]],
-    reference: Trajectory,
-    timestamps: Sequence[float],
-    max_time_diff_s: float = 0.01,
-) -> tuple[Consistency, FloatArray]:
-    """NEES of each bundle-adjusted window: newest keyframe relative to the (fixed) oldest keyframe.
+    records: list[tuple[float, float, FloatArray, FloatArray, FloatArray]], reference: Trajectory, max_time_diff_s: float = 0.01
+) -> tuple[ConsistencyStats, FloatArray]:
+    """NEES of every bundle-adjusted window: the newest keyframe's motion relative to the fixed oldest keyframe.
 
-    With the oldest keyframe as gauge, the marginal covariance of the newest pose is the covariance of the relative
-    motion T_new_old = T_new_world T_world_old (left perturbation), so the same test as ``relative_nees`` applies over
-    the window. Valid for ``ba_gauge: fix`` (with a prior the covariance also contains the oldest pose's uncertainty).
+    With the oldest keyframe as the gauge, the marginal covariance of the newest pose (Schur inverse or GTSAM
+    ``Marginals``) is the covariance of T_new,old, so the frame-to-frame test applies over the whole window and
+    checks the uncertainty of the bundle-adjusted solution (landmark uncertainty included, unlike the per-frame LM).
 
     Args:
-        records: (oldest index, newest index, T_cw oldest, T_cw newest, 6x6 covariance) per optimisation.
-        reference: Ground-truth T_world_cam in the camera frame.
-        timestamps: Frame timestamps (indexable by frame index).
-        max_time_diff_s: Association tolerance.
+        records: (oldest t, newest t, T_cam,world oldest, T_cam,world newest, 6x6 covariance) per window.
+        reference: Ground-truth camera trajectory (T_world,cam).
+        max_time_diff_s: Timestamp association tolerance.
 
     Returns:
-        Summary and per-record NEES.
+        The summary and the per-window NEES values.
     """
     ref_t = np.asarray(reference.timestamps)
-    nees = np.full(len(records), np.nan)
-    if ref_t.size == 0:
-        return Consistency(float("nan"), float("nan"), float("nan"), float("nan"), 0), nees
-
-    def lookup(t: float) -> FloatArray | None:
-        """Nearest ground-truth pose in time."""
-        j = int(np.argmin(np.abs(ref_t - t)))
-        return reference.poses[j] if abs(ref_t[j] - t) <= max_time_diff_s else None
-
-    for i, (old, new, cw_old, cw_new, cov) in enumerate(records):
-        gt_old, gt_new = lookup(timestamps[old]), lookup(timestamps[new])
-        if gt_old is None or gt_new is None or not np.isfinite(cov).all():
+    values = []
+    for t_old, t_new, cw_old, cw_new, cov in records:
+        i, j = int(np.argmin(np.abs(ref_t - t_old))), int(np.argmin(np.abs(ref_t - t_new)))
+        if abs(ref_t[i] - t_old) > max_time_diff_s or abs(ref_t[j] - t_new) > max_time_diff_s or i == j or not np.isfinite(cov).all():
             continue
-        rel_est = cw_new @ invert_pose(cw_old)  # T_new_old.
-        rel_gt = invert_pose(gt_new) @ gt_old
-        delta = rel_est @ invert_pose(rel_gt)
-        rvec, _ = cv2.Rodrigues(delta[:3, :3])
-        err = np.concatenate([delta[:3, 3], rvec.ravel()])
+        rel_true = invert_pose(reference.poses[j]) @ reference.poses[i]  # T_new,old (true).
+        delta = se3_log(cw_new @ invert_pose(cw_old) @ invert_pose(rel_true))
         try:
-            nees[i] = float(err @ np.linalg.solve(cov, err))
+            values.append(float(delta @ np.linalg.solve(cov, delta)))
         except np.linalg.LinAlgError:
             continue
-    valid = nees[np.isfinite(nees)]
-    if valid.size == 0:
-        return Consistency(float("nan"), float("nan"), float("nan"), float("nan"), 0), nees
-    return (
-        Consistency(float(np.mean(valid)), float(np.median(valid)), float(np.mean(valid) / 6.0), float(np.mean(valid > CHI2_6_95)), int(valid.size)),
-        nees,
-    )
+    nees = np.asarray(values)
+    if nees.size == 0:
+        return ConsistencyStats(float("nan"), float("nan"), float("nan"), 0), nees
+    lo, hi = chi2.ppf(0.025, 6), chi2.ppf(0.975, 6)
+    return ConsistencyStats(float(nees.mean()), float(np.median(nees)), float(((nees > lo) & (nees < hi)).mean()), int(nees.size)), nees

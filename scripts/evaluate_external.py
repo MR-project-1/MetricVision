@@ -1,104 +1,68 @@
-"""Evaluate a trajectory produced by an external system (libviso2, ORB-SLAM3, Basalt, ...) with our metrics.
+"""Evaluate an external system's trajectory (ORB-SLAM3, VINS-Fusion, Basalt, ...) with exactly our metrics.
 
-The result is written like one of our runs (results/<dataset tag>/<name>/ with trajectory.tum/.kitti, frame_stats.csv
-and summary.json), so make_report_assets.py and compare_runs.py treat it exactly like our own methods.
+The external estimate is converted into a run folder that ``compare_runs.py`` understands (``trajectory.tum`` +
+``reference.tum`` + ``summary.json``), so external baselines and our configurations go through one evaluation path.
+
+Inputs:
+* ``--estimate``: TUM file (``t x y z qx qy qz qw``) or, with ``--kitti-format``, a KITTI pose file (one 3x4 per line;
+  timestamps then come from the reference run).
+* ``--reference-run``: one of our run folders on the same sequence (its ``reference.tum`` is the ground truth in the
+  body frame we evaluate in).
+* ``--body-from-estimate``: optional 4x4 (16 numbers, row-major) if the external system reports another frame
+  (e.g. an IMU/body frame instead of the left camera); poses are conjugated into our body frame.
 
 Usage:
-    uv run python scripts/evaluate_external.py --config configs/kitti.yaml:$KITTI_ROOT \
-        --trajectory orbslam3_kitti00.txt --format kitti --name ext_orbslam3
-    uv run python scripts/evaluate_external.py --config configs/euroc.yaml:$EUROC_ROOT \
-        --trajectory CameraTrajectory.txt --format tum --frame camera --name ext_orbslam3
-
-Formats: ``kitti`` (12 values per line, one line per frame, timestamps taken from the dataset) or ``tum``
-(t x y z qx qy qz qw). ``--frame camera`` (default): poses of the left camera (converted to the ground-truth body
-frame like our own estimates); ``--frame body``: already in the ground-truth frame. Run the external system with loop
-closing disabled so that it is compared as odometry.
+    uv run python scripts/evaluate_external.py --estimate orbslam3_kitti00.txt --kitti-format \
+        --reference-run results/kitti_00/fast_orb_klt --out results/kitti_00/orbslam3_stereo
 """
 
 from __future__ import annotations  # Postponed evaluation of type hints.
 
 import argparse  # CLI.
+import json  # Output.
 from pathlib import Path  # Paths.
 
 import numpy as np  # Arrays.
-from scipy.spatial.transform import Rotation  # Quaternions.
 
-from metricvision.backend.stats import FrameStats  # Per-frame record.
-from metricvision.config import ExperimentConfig  # Dataset construction.
-from metricvision.core.geometry import make_pose  # Poses.
 from metricvision.core.types import Trajectory  # Trajectory type.
-from metricvision.datasets import DATASETS  # Registry.
-from metricvision.evaluation.trajectory_metrics import evaluate_trajectory  # Metrics.
-from metricvision.evaluation.writers import write_json, write_kitti, write_rows_csv, write_tum  # Writers.
-from metricvision.pipeline import RunSummary  # Summary format.
-
-
-def _timestamps(dataset) -> np.ndarray:  # noqa: ANN001
-    """Frame timestamps of a dataset (cheap attribute when available, else by loading frames)."""
-    stamps = getattr(dataset, "_timestamps", None)
-    if stamps is not None:
-        return np.asarray(stamps, dtype=np.float64)
-    return np.array([dataset.load_frame(i).timestamp for i in range(len(dataset))])
-
-
-def read_trajectory(path: Path, fmt: str, timestamps: np.ndarray) -> Trajectory:
-    """Read a KITTI- or TUM-format trajectory.
-
-    Args:
-        path: File.
-        fmt: ``kitti`` or ``tum``.
-        timestamps: Dataset timestamps (KITTI format).
-
-    Returns:
-        Trajectory of T_world_frame.
-
-    Raises:
-        ValueError: If a KITTI file has more poses than the dataset has frames.
-    """
-    rows = np.loadtxt(path, comments="#", ndmin=2)
-    trajectory = Trajectory()
-    if fmt == "kitti":
-        if len(rows) > len(timestamps):
-            raise ValueError(f"{path} has {len(rows)} poses but the dataset has {len(timestamps)} frames")
-        for t, row in zip(timestamps, rows, strict=False):
-            trajectory.append(float(t), np.vstack([row.reshape(3, 4), [0.0, 0.0, 0.0, 1.0]]))
-    else:
-        for row in rows:
-            trajectory.append(float(row[0]), make_pose(Rotation.from_quat(row[4:8]).as_matrix(), row[1:4]))
-    return trajectory
+from metricvision.evaluation.kitti_metrics import kitti_segment_errors, load_kitti_poses  # Devkit metric.
+from metricvision.evaluation.live_report import read_tum  # TUM reader.
+from metricvision.evaluation.trajectory_metrics import evaluate_trajectory  # ATE / RPE.
+from metricvision.evaluation.writers import sanitise_for_json, write_kitti, write_tum  # Writers.
 
 
 def main() -> None:
-    """Evaluate and write the run folder."""
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--config", required=True, help="<config.yaml>:<dataset root>")
-    parser.add_argument("--trajectory", type=Path, required=True)
-    parser.add_argument("--format", choices=["kitti", "tum"], required=True)
-    parser.add_argument("--frame", choices=["camera", "body"], default="camera")
-    parser.add_argument("--name", required=True, help="run folder name, e.g. ext_orbslam3")
-    parser.add_argument("--results", type=Path, default=Path("results"))
-    parser.add_argument("--ms-per-frame", type=float, default=float("nan"), help="runtime reported by the external system, if known")
+    """Convert, evaluate and write."""
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--estimate", type=Path, required=True)
+    parser.add_argument("--kitti-format", action="store_true", help="Estimate is a KITTI pose file (frame-aligned with the reference).")
+    parser.add_argument("--reference-run", type=Path, required=True, help="Our run folder on the same sequence (provides reference.tum).")
+    parser.add_argument("--body-from-estimate", type=float, nargs=16, help="Row-major 4x4 T_body,estimate-frame.")
+    parser.add_argument("--max-time-diff", type=float, default=0.01, help="Timestamp association tolerance (s).")
+    parser.add_argument("--out", type=Path, required=True, help="Output run folder.")
     args = parser.parse_args()
-    config_path, _, root = args.config.partition(":")
-    config = ExperimentConfig.from_yaml(config_path).with_overrides(dataset_root=root or None)
-    dataset = DATASETS.create(config.dataset.name, **config.dataset.params)
-    raw = read_trajectory(args.trajectory, args.format, _timestamps(dataset))
-    estimate = raw.conjugated(dataset.body_from_camera) if args.frame == "camera" else raw
-    reference = dataset.ground_truth()
-    errors = evaluate_trajectory(estimate, reference) if reference is not None else None
-    stats = [
-        FrameStats(i, t, 0, 0, 0, float("nan"), True, False, float("nan"), float("nan"), float("nan"), args.ms_per_frame)
-        for i, t in enumerate(estimate.timestamps)
-    ]
-    summary = RunSummary.from_stats(dataset.tag, args.name, args.name, "external", "external", stats, 0, errors)
-    out = args.results / dataset.tag / args.name
-    out.mkdir(parents=True, exist_ok=True)
-    write_tum(estimate, out / "trajectory.tum")
-    write_kitti(estimate, out / "trajectory.kitti")
-    write_rows_csv([s.to_dict() for s in stats], out / "frame_stats.csv")
-    write_json(summary.to_dict(), out / "summary.json")
-    ate = errors.ate_rmse_m if errors is not None else float("nan")
-    print(f"{args.name} on {dataset.tag}: {len(estimate)} poses, ATE {ate:.3f} m -> {out}")
+    reference = read_tum(args.reference_run / "reference.tum")
+    if args.kitti_format:
+        poses = load_kitti_poses(args.estimate)
+        estimate = Trajectory()
+        for t, pose in zip(reference.timestamps, poses, strict=False):
+            estimate.append(t, pose)
+    else:
+        estimate = read_tum(args.estimate)
+    if args.body_from_estimate:
+        estimate = estimate.conjugated(np.asarray(args.body_from_estimate).reshape(4, 4))
+    errors = evaluate_trajectory(estimate, reference, args.max_time_diff)
+    summary = {"run": args.out.name, "source": str(args.estimate), "num_frames": len(estimate), "errors": errors.to_dict()}
+    if args.kitti_format or "kitti" in str(args.reference_run):
+        n = min(len(estimate), len(reference))
+        kitti = kitti_segment_errors(estimate.poses[:n], reference.poses[:n])
+        summary["kitti"] = {"t_rel_pct": kitti.translation_percent, "r_rel_deg_per_100m": kitti.rotation_deg_per_100m, "segments": kitti.num_segments}
+    args.out.mkdir(parents=True, exist_ok=True)
+    write_tum(estimate, args.out / "trajectory.tum")
+    write_kitti(estimate, args.out / "trajectory.kitti")
+    write_tum(reference, args.out / "reference.tum")
+    (args.out / "summary.json").write_text(json.dumps(sanitise_for_json(summary), indent=2))
+    print(json.dumps(sanitise_for_json(summary), indent=2))
 
 
 if __name__ == "__main__":

@@ -1,114 +1,100 @@
 #!/usr/bin/env bash
-# Method ablations of the sparse rigid-rig pipeline (one factor at a time, then the full proposal).
+# Final-submission ablation matrix (RQ1 rig constraint, back end, loop closure) + paired statistics.
 #
-# Usage (abl_ba5_gtsam*, abl_ransac_colmap need `uv sync --extra industrial`; they are skipped otherwise):
-#   KITTI_ROOT=~/datasets/kitti EUROC_ROOT=~/datasets/euroc/MH_01_easy SEQS="00 05 07" JOBS=4 scripts/run_ablations.sh
-#   KITTI_RECALIB=~/datasets/kitti_recalib/calib_{seq}.txt ...   # optional: Cvisic et al. 2021 recalibration (RQ3).
-#   FOLDERS="/data/wheelchair/lab_01 /data/wheelchair/corridor_02" ...  # optional: our D455 sequences (configs/wheelchair.yaml).
+# Usage:
+#   KITTI_ROOT=~/datasets/kitti EUROC_ROOT=~/datasets/euroc/MH_01_easy SEQS="00 05 07" JOBS=3 scripts/run_ablations.sh
+#   (needs `uv sync --extra factorgraph`; the dinov2 run also needs `--extra learned`; set DINOV2=0 to skip it)
 #
-# Every run starts from REF = the mid-report proposal (sparse, fused xyz anchors, rigid-rig LM) with the shared
-# noise model, and changes ONE thing. Folder names under results/<sequence>/:
-#   Factor isolation of the rig LM (RQ1/RQ2)
-#     abl_ref             REF
-#     abl_mono            LM without right-image residuals (left only, same LM code)  -> value of the rigid rig
-#     abl_nocov           LM without covariance whitening (pixel noise only)
-#     abl_nocov_gate40    ... plus the classic 40-baseline depth gate                  -> covariance vs heuristic
-#     abl_nohuber         Huber off (plain least squares)
-#     abl_sigma1          LM noise pinned to 1 px (mid-report setting)                  -> shared noise model
-#   Rig model (RQ3)
-#     abl_independent     per-camera PnP (12 DoF), implied extrinsic deviation logged
-#     abl_averaged        both per-camera estimates averaged on SE(3)
-#   Method upgrades
-#     abl_ransac_stereo   AP3P + MSAC on the stereo residual
-#     abl_invdepth        inverse-depth anchors
-#     abl_inflate         pose-uncertainty inflation of anchors
-#     abl_invdepth_inflate
-#     abl_adaptive        adaptive noise model
-#     abl_realign5        birth-template re-alignment every 5 frames
-#     abl_klt_stereo      KLT stereo matching + Shi-Tomasi score + low-threshold top-up
-#     abl_ba5 / abl_ba7   sliding-window bundle adjustment over 5 / 7 keyframes
-#     abl_ba5_gtsam       the same window solved with GTSAM (GenericStereoFactor3D); abl_ba5_gtsam_prior: marginal prior gauge
-#     abl_ransac_colmap   COLMAP generalized absolute pose (GP3P LO-RANSAC, stereo pair as a 2-camera rig)
-#   Alternative estimators on the SAME RANSAC inliers (RQ2)
-#     abl_f2f             no anchors (landmarks re-triangulated every frame)
-#     abl_umeyama3d       unweighted 3D-3D alignment
-#     abl_mahalanobis3d   covariance-weighted 3D-3D alignment
-#     abl_soft            SOFT-style decoupling: R from the essential matrix, t from stereo
-#   Runtime
-#     abl_replenish050 / abl_replenish035   re-detect only below 50 % / 35 % of max_features (default 70 %)
-#     full                all upgrades together (= configs/final_*.yaml)
-#     full_recalib        full with the replacement KITTI calibration (only if KITTI_RECALIB is set)
+# Runs (results/<sequence>/<name>), all sparse pipeline, fused anchors, rigid-rig LM unless stated:
+#   vo                 final VO without BA (report Table 1 row 7)
+#   vo_mono_lm         LM without right-image residuals (rig constraint off in the refinement)        RQ1
+#   rig_independent    left/right poses estimated independently, left output                         RQ1
+#   rig_averaged       independent poses averaged on SE(3)                                            RQ1
+#   vo_stereo_ransac   P3P + MSAC on the stereo residual instead of left-only PnP RANSAC
+#   vo_depth_gate      classic depth gate (40 baselines) instead of relying on covariance weighting        RQ2
+#   vo_no_cov_gate     covariance weighting off + depth gate (the classical recipe)                        RQ2
+#   vo_inflation       pose-uncertainty inflation of fused anchors                                         RQ2
+#   vo_sigma05         one noise model: LM pixel sigma = stereo sigma (0.5 px)                             RQ2
+#   ba_numpy           + 5-keyframe window BA, our NumPy Schur LM
+#   ba_gtsam           + the same window in GTSAM (report row 8)
+#   ba_gtsam_prior     + GTSAM with the marginal-covariance gauge prior
+#   loop_thumb         ba_gtsam + loop closure, thumbnail descriptor (report row 9; see trajectory_loop.tum)
+#   loop_dinov2        ba_gtsam + loop closure, DINOv2 descriptor
+#   KITTI only, baseline perturbed by +-1% (sensitivity of metric scale to extrinsic error):
+#   vo_b099 / vo_b101, rig_averaged_b101
 set -euo pipefail
 
 KITTI_ROOT=${KITTI_ROOT:-/data/kitti}
-EUROC_ROOT=${EUROC_ROOT:-}  # Optional; empty skips EuRoC.
-SEQS=${SEQS:-00}  # KITTI sequences.
+EUROC_ROOT=${EUROC_ROOT:-/data/euroc/MH_01_easy}
+SEQS=${SEQS:-"00 05 07"}
 JOBS=${JOBS:-3}
+DINOV2=${DINOV2:-1}
 RESULTS=${RESULTS:-results}
-KITTI_RECALIB=${KITTI_RECALIB:-}
 cd "$(dirname "$0")/.."
 mkdir -p "$RESULTS/logs"
 unset PYTHONPATH
 
-REF="--pipeline sparse --anchor fused --refine lm"
-FULL="--set odometry.pnp.ransac=stereo --set odometry.anchor_param=inverse_depth --set odometry.anchor_pose_inflation=true \
---set odometry.noise_model=adaptive --set odometry.realign_every=5 --set stereo_frontend.stereo_matcher=klt \
---set stereo_frontend.corner_score=min_eig --set stereo_frontend.fast_threshold_min=7 --set odometry.ba_window=5"
 variants=(
-  "abl_ref|"
-  "abl_mono|--set odometry.lm_right_residuals=false"
-  "abl_nocov|--set odometry.lm_covariance_weighting=false"
-  "abl_nocov_gate40|--set odometry.lm_covariance_weighting=false --set odometry.max_depth_baselines=40"
-  "abl_nohuber|--set odometry.pnp.lm_huber_delta=.inf"
-  "abl_sigma1|--set odometry.pnp.lm_pixel_sigma=1.0"
-  "abl_independent|--set odometry.rig_mode=independent"
-  "abl_averaged|--set odometry.rig_mode=averaged"
-  "abl_ransac_stereo|--set odometry.pnp.ransac=stereo"
-  "abl_invdepth|--set odometry.anchor_param=inverse_depth"
-  "abl_inflate|--set odometry.anchor_pose_inflation=true"
-  "abl_invdepth_inflate|--set odometry.anchor_param=inverse_depth --set odometry.anchor_pose_inflation=true"
-  "abl_adaptive|--set odometry.noise_model=adaptive"
-  "abl_realign5|--set odometry.realign_every=5"
-  "abl_klt_stereo|--set stereo_frontend.stereo_matcher=klt --set stereo_frontend.corner_score=min_eig --set stereo_frontend.fast_threshold_min=7"
-  "abl_ba5|--set odometry.ba_window=5"
-  "abl_ba7|--set odometry.ba_window=7"
-  "abl_ba5_gtsam|--set odometry.ba_window=5 --set odometry.ba_solver=gtsam"
-  "abl_ba5_gtsam_prior|--set odometry.ba_window=5 --set odometry.ba_solver=gtsam --set odometry.ba_gauge=prior"
-  "abl_ransac_colmap|--set odometry.pnp.ransac=colmap_rig"
-  "abl_f2f|--anchor previous"
-  "abl_umeyama3d|--set odometry.pose_method=umeyama3d"
-  "abl_mahalanobis3d|--set odometry.pose_method=mahalanobis3d"
-  "abl_soft|--set odometry.pose_method=soft"
-  "abl_replenish050|--set stereo_frontend.replenish_fraction=0.5"
-  "abl_replenish035|--set stereo_frontend.replenish_fraction=0.35"
-  "full|$FULL"
+  "vo|"
+  "vo_mono_lm|--set odometry.lm_right_residuals=false"
+  "rig_independent|--set odometry.rig_mode=independent"
+  "rig_averaged|--set odometry.rig_mode=averaged"
+  "vo_stereo_ransac|--set odometry.pnp.ransac=stereo"
+  "vo_depth_gate|--set odometry.max_depth_baselines=40"
+  "vo_no_cov_gate|--set odometry.lm_covariance_weighting=false --set odometry.max_depth_baselines=40"
+  "vo_inflation|--set odometry.anchor_pose_inflation=true"
+  "vo_sigma05|--set odometry.pnp.lm_pixel_sigma=0.5"
+  "ba_numpy|--window 5"
+  "ba_gtsam|--window 5 --set odometry.window_solver=gtsam"
+  "ba_gtsam_prior|--window 5 --set odometry.window_solver=gtsam --set odometry.window_gauge=prior"
+  "loop_thumb|--window 5 --set odometry.window_solver=gtsam --set odometry.loop_closure=true"
 )
-
-commands=()
-HAVE_GTSAM=$(uv run python -c "import gtsam" >/dev/null 2>&1 && echo 1 || echo 0)  # Optional industrial back ends.
-HAVE_PYCOLMAP=$(uv run python -c "import pycolmap" >/dev/null 2>&1 && echo 1 || echo 0)
-add_runs() {  # $1 = tag, $2 = base command
-  for v in "${variants[@]}"; do
-    name=${v%%|*}; extra=${v#*|}
-    if [[ $name == *gtsam* && $HAVE_GTSAM == 0 ]] || [[ $name == *colmap* && $HAVE_PYCOLMAP == 0 ]]; then
-      echo "skipping $name (uv sync --extra industrial)"; continue
-    fi
-    commands+=("$2 $REF $extra --run-name $name > $RESULTS/logs/${1}_${name}.log 2>&1")
-  done
-}
-for seq in $SEQS; do
-  base="uv run metricvision run configs/kitti.yaml --dataset-root $KITTI_ROOT --sequence $seq --output-dir $RESULTS --no-progress"
-  add_runs "kitti_$seq" "$base"
-  if [ -n "$KITTI_RECALIB" ]; then
-    commands+=("$base $REF $FULL --set dataset.calib_file=$KITTI_RECALIB --run-name full_recalib > $RESULTS/logs/kitti_${seq}_full_recalib.log 2>&1")
-  fi
-done
-FOLDERS=${FOLDERS:-}
-for folder in $FOLDERS; do
-  add_runs "folder_$(basename "$folder")" "uv run metricvision run configs/wheelchair.yaml --dataset-root $folder --output-dir $RESULTS --no-progress"
-done
-if [ -n "$EUROC_ROOT" ]; then
-  add_runs euroc "uv run metricvision run configs/euroc.yaml --dataset-root $EUROC_ROOT --output-dir $RESULTS --no-progress"
+if [ "$DINOV2" = 1 ]; then
+  variants+=("loop_dinov2|--window 5 --set odometry.window_solver=gtsam --set odometry.loop_closure=true --set odometry.loop.descriptor=dinov2 --set odometry.loop.min_similarity=0.7")
 fi
 
-printf '%s\0' "${commands[@]}" | xargs -0 -P "$JOBS" -I{} bash -c '{} && echo "done: {}" | cut -c1-160 || echo "FAILED: {}"'
+commands=()
+add() {  # dataset-tag config root extra-args name variant-args
+  local tag=$1 cfg=$2 root=$3 extra=$4 name=$5 args=$6
+  commands+=("uv run metricvision run $cfg --dataset-root $root --output-dir $RESULTS --no-progress --pipeline sparse --anchor fused --refine lm $extra $args --run-name $name > $RESULTS/logs/${tag}_${name}.log 2>&1")
+}
+for seq in $SEQS; do
+  for v in "${variants[@]}"; do add "kitti_$seq" configs/kitti.yaml "$KITTI_ROOT" "--sequence $seq" "${v%%|*}" "${v#*|}"; done
+  add "kitti_$seq" configs/kitti.yaml "$KITTI_ROOT" "--sequence $seq" vo_b099 "--set dataset.baseline_scale=0.99"
+  add "kitti_$seq" configs/kitti.yaml "$KITTI_ROOT" "--sequence $seq" vo_b101 "--set dataset.baseline_scale=1.01"
+  add "kitti_$seq" configs/kitti.yaml "$KITTI_ROOT" "--sequence $seq" rig_averaged_b101 "--set dataset.baseline_scale=1.01 --set odometry.rig_mode=averaged"
+done
+for v in "${variants[@]}"; do add euroc configs/euroc.yaml "$EUROC_ROOT" "" "${v%%|*}" "${v#*|}"; done
+
+printf '%s\0' "${commands[@]}" | xargs -0 -P "$JOBS" -I{} bash -c '{} && echo "done: {}" | cut -c1-160 || echo "FAILED: {}" | cut -c1-200'
+
+# Paired statistics (KITTI sequences pooled; EuRoC separately).
+kitti_runs() { for seq in $SEQS; do printf '%s ' "$(ls -d "$RESULTS"/kitti_"$seq"/"$1" 2>/dev/null)"; done; }
+euroc_dir=$(ls -d "$RESULTS"/euroc*/ 2>/dev/null | head -1)
+compare() {  # a b label-a label-b
+  local a=$1 b=$2
+  # shellcheck disable=SC2046
+  uv run python scripts/compare_runs.py --a $(kitti_runs "$a") --b $(kitti_runs "$b") --label-a "$a" --label-b "$b" \
+    --kitti-poses "$KITTI_ROOT/poses" --out "$RESULTS/stats/kitti_${a}_vs_${b}.json" || true
+  if [ -n "$euroc_dir" ]; then
+    uv run python scripts/compare_runs.py --a "$euroc_dir$a" --b "$euroc_dir$b" --label-a "$a" --label-b "$b" \
+      --out "$RESULTS/stats/euroc_${a}_vs_${b}.json" || true
+  fi
+}
+mkdir -p "$RESULTS/stats"
+compare vo_mono_lm vo          # RQ1: rig residuals in the LM
+compare rig_independent vo     # RQ1: independent cameras vs rigid rig
+compare rig_averaged vo        # RQ1: averaged cameras vs rigid rig
+compare vo vo_stereo_ransac
+compare vo_depth_gate vo       # RQ2: covariance weighting vs the depth-gate heuristic
+compare vo_no_cov_gate vo      # RQ2: classical recipe vs ours
+compare vo vo_inflation        # RQ2: consistent anchors (also read consistency.mean_nees in summary.json)
+compare vo vo_sigma05          # RQ2: one noise model
+compare vo ba_numpy
+compare ba_numpy ba_gtsam      # Same factors, two solvers: should be indistinguishable
+compare ba_gtsam ba_gtsam_prior
+# Loop closure: compare the VO output with the smoothed loop-closed trajectory of the same run.
+uv run python scripts/compare_runs.py --a $(kitti_runs loop_thumb) --b $(kitti_runs loop_thumb) --trajectory trajectory.tum \
+  --trajectory-b trajectory_loop.tum --label-a causal --label-b loop_smoothed --kitti-poses "$KITTI_ROOT/poses" \
+  --out "$RESULTS/stats/kitti_loop_causal_vs_smoothed.json" || true
+echo "Statistics in $RESULTS/stats/"

@@ -27,6 +27,8 @@ def build_parser() -> argparse.ArgumentParser:
     run = commands.add_parser("run", help="Run one experiment from a YAML config.")  # `metricvision run`.
     run.add_argument("config", type=Path, help="Path to the experiment YAML file.")  # Required config path.
     run.add_argument("--matcher", help="Override the front end (e.g. orb, sift).")  # Swap extractor without editing YAML.
+    run.add_argument("--calibration", help="Rig calibration YAML for the wheelchair bags (default: from the config).")
+    run.add_argument("--stereo-frontend", help="Sparse pipeline front end: fast_orb_klt (classical) or superpoint_lightglue (learned).")
     run.add_argument("--dataset-root", help="Override the dataset root folder.")  # Point at data elsewhere.
     run.add_argument("--max-frames", type=int, help="Process at most this many frames.")  # Quick tests.
     run.add_argument("--output-dir", type=Path, help="Override the results root folder.")  # Redirect outputs.
@@ -35,6 +37,20 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--sequence", help="Override the dataset sequence (KITTI: 00-21; EuRoC scenes are chosen with --dataset-root)."
     )  # Other sequences.
+    run.add_argument("--depth", help="Override the dense pipeline depth source (sgbm, depth_anything_v2 = monocular metric VO).")  # Mono VO.
+    run.add_argument("--window", type=int, help="Sparse pipeline: windowed BA size in keyframes (0 disables).")  # BA.
+    run.add_argument(
+        "--depth-prior", action=argparse.BooleanOptionalAction, default=None, help="Sparse pipeline: gated monocular depth priors in the BA."
+    )  # Priors.
+    run.add_argument(
+        "--dynamic-mask", action=argparse.BooleanOptionalAction, default=None, help="Mask people and vehicles (SegFormer, Cityscapes)."
+    )  # Dynamics.
+    run.add_argument(
+        "--dynamic-gate",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Sparse pipeline: drop tracks inconsistent with their landmark (motion/occlusion).",
+    )  # Dynamics.
     run.add_argument("--anchor", choices=["previous", "birth", "fused"], help="Override sparse-pipeline point anchoring.")  # Anchoring ablation.
     run.add_argument("--run-name", help="Output folder name (defaults to the front-end name).")  # Keep ablations apart.
     run.add_argument(
@@ -43,8 +59,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="SECTION.KEY=VALUE",
-        help="Generic override, repeatable (e.g. --set odometry.pnp.ransac=stereo --set odometry.rig_mode=independent).",
-    )  # Any option without a dedicated flag.
+        help="Generic override, repeatable: e.g. odometry.window_solver=gtsam, odometry.loop_closure=true, odometry.rig_mode=averaged, "
+        "odometry.pnp.ransac=stereo, odometry.loop.descriptor=dinov2, dataset.baseline_scale=1.01.",
+    )  # Any config key without a dedicated flag.
     run.add_argument("--no-progress", action="store_true", help="Hide the progress bar.")  # For logs/CI.
 
     commands.add_parser("list", help="List registered datasets, matchers and depth estimators.")  # `metricvision list`.
@@ -67,21 +84,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("stereo front ends:", ", ".join(STEREO_FRONTENDS.names()))  # Sparse front-end keys (sparse pipeline).
         print("depth estimators: ", ", ".join(DEPTH_ESTIMATORS.names()))  # Depth keys.
         return 0  # Success.
-    config = (
-        ExperimentConfig.from_yaml(args.config)
-        .with_overrides(  # Load YAML, then apply CLI overrides.
-            matcher=args.matcher,  # Optional extractor swap.
-            dataset_root=args.dataset_root,  # Optional data location.
-            max_frames=args.max_frames,  # Optional frame cap.
-            output_dir=args.output_dir,  # Optional results folder.
-            pipeline=args.pipeline,  # Optional pipeline swap.
-            refine=args.refine,  # Optional refinement swap.
-            run_name=args.run_name,  # Optional folder name.
-            anchor=args.anchor,  # Optional anchoring swap.
-            sequence=args.sequence,  # Optional sequence swap.
-        )
-        .with_settings(args.settings)
-    )  # Generic --set overrides last.
+    config = ExperimentConfig.from_yaml(args.config).with_overrides(  # Load YAML, then apply CLI overrides.
+        matcher=args.matcher,  # Optional extractor swap.
+        dataset_root=args.dataset_root,  # Optional data location.
+        max_frames=args.max_frames,  # Optional frame cap.
+        output_dir=args.output_dir,  # Optional results folder.
+        pipeline=args.pipeline,  # Optional pipeline swap.
+        refine=args.refine,  # Optional refinement swap.
+        run_name=args.run_name,  # Optional folder name.
+        anchor=args.anchor,  # Optional anchoring swap.
+        sequence=args.sequence,  # Optional sequence swap.
+        depth=args.depth,  # Optional depth source.
+        window=args.window,  # Optional BA size.
+        depth_prior=args.depth_prior,  # Optional priors.
+        stereo_frontend=args.stereo_frontend,  # Optional classical/learned front end.
+        calibration=args.calibration,  # Optional rig file (wheelchair bags).
+        dynamic_mask=args.dynamic_mask,  # Optional masking.
+        dynamic_gate=args.dynamic_gate,  # Optional gate.
+    ).with_settings(args.settings)  # Generic --set overrides last.
     runner = ExperimentRunner(config)  # Build all components.
     summary = runner.run(show_progress=not args.no_progress)  # Run the experiment.
     print(json.dumps(sanitise_for_json(summary.to_dict()), indent=2))  # Show the summary.

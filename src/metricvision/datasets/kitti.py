@@ -66,9 +66,8 @@ class KittiOdometryDataset(StereoDataset):
         Args:
             root: Folder containing ``sequences/`` (and optionally ``poses/``).
             sequence: Sequence number, e.g. ``"00"`` or ``5``.
-            calib_file: Alternative ``calib.txt`` (same P0/P1 format), e.g. the recalibration of Cvisic et al. 2021;
-                ``{seq}`` is replaced by the two-digit sequence. Default: the sequence's own file.
-            baseline_scale: Multiplies the baseline (deliberate extrinsic error for sensitivity studies; 1 = off).
+            calib_file: Alternative ``calib.txt`` (e.g. a perturbed calibration for the robustness study).
+            baseline_scale: Multiplies the baseline (RQ: sensitivity of the metric scale to extrinsic error).
 
         Raises:
             FileNotFoundError: If the sequence folder or its images are missing.
@@ -83,10 +82,7 @@ class KittiOdometryDataset(StereoDataset):
         if not self._left_paths or len(self._left_paths) != len(self._right_paths):  # Both cameras must match.
             raise FileNotFoundError(f"Missing or unpaired images in {sequence_dir}")  # Refuse inconsistent data.
         self._timestamps = np.loadtxt(sequence_dir / "times.txt", dtype=np.float64).reshape(-1)  # Seconds since start.
-        calib_path = Path(str(calib_file).replace("{seq}", self._sequence)).expanduser() if calib_file else sequence_dir / "calib.txt"
-        if not calib_path.is_file():  # Clear error for a wrong override.
-            raise FileNotFoundError(f"Missing calibration {calib_path}")
-        calibration = _read_calibration(calib_path)  # Projection matrices.
+        calibration = _read_calibration(Path(calib_file).expanduser() if calib_file else sequence_dir / "calib.txt")  # Projection matrices.
         p0 = calibration["P0"].reshape(3, 4)  # Left grayscale camera projection.
         p1 = calibration["P1"].reshape(3, 4)  # Right grayscale camera projection.
         height, width = _read_image(self._left_paths[0]).shape  # Image size from the first frame.

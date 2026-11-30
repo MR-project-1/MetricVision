@@ -8,20 +8,23 @@ from typing import Any  # Loosely typed config dictionaries.
 import numpy as np  # Array maths.
 
 from metricvision.backend.keyframe import KeyframeConfig, KeyframePolicy  # Keyframe selection.
-from metricvision.backend.pose import PnPConfig, PnPPoseEstimator  # Robust pose estimation.
+from metricvision.backend.pose import PnPConfig, PnPPoseEstimator, PoseEstimate  # Robust pose estimation.
 from metricvision.backend.stats import FrameStats  # Per-frame measurements.
-from metricvision.core.geometry import invert_pose  # Rigid inverse.
+from metricvision.core.geometry import invert_pose, orthonormalize_pose  # Rigid inverse, SO(3) projection.
 from metricvision.core.stereo import triangulation_covariance  # Depth uncertainty for the LM weighting.
 from metricvision.core.types import (  # Shared types.
     BoolArray,
+    Correspondences,
     Float32Array,
     FloatArray,
+    FrameDebug,
     ImageView,
     StereoCamera,
     StereoFrame,
     Trajectory,
 )
 from metricvision.depth.base import DepthEstimator  # Fixed depth source.
+from metricvision.dynamic import DynamicMasker, pixels_in_mask  # Movable-object masking.
 from metricvision.evaluation.frontend_metrics import essential_inlier_ratio  # Front-end-only metric.
 from metricvision.frontend.base import FeatureMatcher  # The component under test.
 
@@ -42,34 +45,32 @@ class OdometryConfig:
             (pure frame-to-frame), ``birth`` keeps each track's 3D point (in world coordinates) from the frame
             where it was first triangulated, so long tracks constrain many poses without chaining their errors;
             ``fused`` additionally fuses each new stereo observation into the anchor by inverse covariance.
-        anchor_param: Sparse pipeline: landmark model of birth/fused anchors, ``xyz`` (Gaussian world point) or
-            ``inverse_depth`` (point on the birth ray, inverse depth fused in 1-D; faithful for far points).
-        anchor_pose_inflation: Add the triangulating camera's pose uncertainty (LM covariance) to every new
-            point observation, so repeated observations do not make anchors over-confident.
-        noise_model: ``fixed`` uses ``stereo_sigma_px`` throughout; ``adaptive`` re-estimates the pixel noise from
-            the whitened LM residuals of the inliers (robust median), so triangulation covariance, LM weighting
-            and chi^2 gates stay calibrated on every dataset.
-        noise_adapt_rate: Exponential smoothing factor of the adaptive noise estimate.
-        noise_bounds_px: Clamp of the adaptive noise estimate.
-        max_depth_baselines: Depth gate for pose estimation: points farther than this many baselines are not used
-            (0 disables; the classic heuristic that covariance weighting should beat).
-        realign_every: Re-align long tracks against their birth template every N frames (0 disables).
-        realign_min_age: Only tracks at least this many frames old are re-aligned.
-        realign_max_shift_px: Larger corrections are treated as failures and the track is dropped.
-        rig_mode: ``rigid`` (one pose, both images through the fixed baseline), ``independent`` (left and right
-            camera poses estimated separately; the left one is reported and the implied extrinsic deviation
-            is recorded) or ``averaged`` (the two independent estimates averaged on SE(3)).
-        pose_method: Sparse pipeline, rigid mode: estimator applied to the RANSAC inliers. ``pnp`` (the configured
-            PnP refinement, e.g. the rigid-rig LM), ``umeyama3d`` (unweighted 3D-3D alignment), ``mahalanobis3d``
-            (covariance-weighted 3D-3D) or ``soft`` (rotation from the essential matrix, translation from stereo).
-        ba_window: Sparse pipeline: keyframes in the sliding-window bundle adjustment (0 disables it; 5-7 typical).
-        ba_keyframe_every: New keyframe every N frames...
-        ba_min_translation_m: ...or after this much camera motion.
-        ba_iterations: Levenberg-Marquardt iterations per window optimisation.
-        ba_solver: ``numpy`` (our Schur-complement LM, the reference) or ``gtsam`` (GTSAM factor graph with
-            ``GenericStereoFactor3D``, the identical (u_L, v_L, u_R) residual; needs ``--extra industrial``).
-        ba_gauge: GTSAM only: ``fix`` holds the oldest keyframe constant; ``prior`` ties it to its previous marginal
-            covariance (approximate marginalisation of the keyframes that left the window).
+        window_size: Sparse pipeline only: keyframes in the sliding-window bundle adjustment (0 disables BA).
+        window_keyframe_interval: Sparse pipeline only: a window keyframe is inserted every this many frames.
+        window_iterations: Maximum LM iterations of each windowed BA.
+        depth_prior: Sparse pipeline only: add gated monocular depth priors (from the configured depth estimator) to the BA.
+        depth_prior_rel_sigma: Prior standard deviation as a fraction of the prior depth.
+        depth_prior_scale_align: Rescale network depth to the stereo scale per keyframe before gating.
+        depth_prior_gate_sigmas: Per-landmark prior consistency gate, in combined standard deviations.
+        dynamic_mask: Mask potentially moving objects (people, vehicles) with a segmentation network: no features
+            are detected or tracked there, and matches landing on them are dropped (both pipelines).
+        dynamic_gate: Sparse pipeline, fused anchors: drop a track when its new stereo triangulation is inconsistent
+            with its landmark (Mahalanobis test), i.e. the point moved or the track jumped onto an occluder.
+        dynamic_gate_chi2: Threshold of that test on the squared Mahalanobis distance (3 dof).
+        window_solver: Sparse pipeline: ``numpy`` (our Schur-complement LM) or ``gtsam`` (same factors in GTSAM).
+        window_gauge: ``fix`` (oldest keyframe constant) or ``prior`` (GTSAM: prior from its previous marginal).
+        rig_mode: Sparse pipeline (RQ1 ablation): ``rigid`` (one pose, left + right residuals through the known
+            extrinsic), ``independent`` (left and right poses estimated separately by monocular LM; the implied
+            extrinsic deviation is reported, the left pose is output) or ``averaged`` (the two independent poses
+            averaged on SE(3) after mapping the right one through the extrinsic).
+        loop_closure: Sparse pipeline: place recognition + PnP verification + GTSAM pose graph (``loop`` section).
+        loop: Loop-closure settings (see ``LoopClosureConfig``).
+        max_depth_baselines: Sparse pipeline (RQ2 baseline): classic depth gate, points predicted farther than this many
+            baselines are not used for pose estimation (0 = off). Covariance weighting is the principled alternative;
+            this gate is the heuristic it has to beat.
+        anchor_pose_inflation: Sparse pipeline, birth/fused anchors: add the observing camera's pose uncertainty
+            (LM covariance) to every new triangulation in the world frame, so repeated fusion does not make landmarks
+            over-confident (the triangulation covariance alone treats the pose as exact).
     """
 
     pnp: PnPConfig = field(default_factory=PnPConfig)  # PnP settings.
@@ -80,42 +81,23 @@ class OdometryConfig:
     lm_right_residuals: bool = True  # Rigid-rig (stereo) residuals on/off.
     lm_covariance_weighting: bool = True  # Covariance whitening on/off.
     sparse_point_anchor: str = "previous"  # previous | birth | fused.
-    anchor_param: str = "xyz"  # xyz | inverse_depth.
-    anchor_pose_inflation: bool = False  # Pose uncertainty into point covariance.
-    noise_model: str = "fixed"  # fixed | adaptive.
-    noise_adapt_rate: float = 0.05  # EMA factor.
-    noise_bounds_px: tuple[float, float] = (0.1, 3.0)  # Clamp.
-    max_depth_baselines: float = 0.0  # Depth gate (0 = off).
-    realign_every: int = 0  # Track re-alignment period (0 = off).
-    realign_min_age: int = 3  # Minimum track age for re-alignment.
-    realign_max_shift_px: float = 2.0  # Re-alignment acceptance.
+    window_size: int = 0  # Windowed BA off by default.
+    window_keyframe_interval: int = 3  # Keyframe spacing in frames.
+    window_iterations: int = 8  # BA iteration budget.
+    depth_prior: bool = False  # Monocular depth priors off by default.
+    depth_prior_rel_sigma: float = 0.1  # 10% prior noise.
+    depth_prior_scale_align: bool = True  # Stereo-anchored prior scale.
+    depth_prior_gate_sigmas: float = 3.0  # 3-sigma consistency gate.
+    dynamic_mask: bool = False  # Semantic masking of movable objects off by default.
+    dynamic_gate: bool = False  # Geometric dynamic/occlusion gate off by default.
+    dynamic_gate_chi2: float = 16.27  # chi^2(3 dof, 99.9%).
+    window_solver: str = "numpy"  # numpy | gtsam.
+    window_gauge: str = "fix"  # fix | prior.
     rig_mode: str = "rigid"  # rigid | independent | averaged.
-    pose_method: str = "pnp"  # pnp | umeyama3d | mahalanobis3d | soft.
-    ba_window: int = 0  # Keyframe bundle-adjustment window (0 = off).
-    ba_keyframe_every: int = 3  # Keyframe period (frames).
-    ba_min_translation_m: float = 1.0  # ...or keyframe after this much motion.
-    ba_iterations: int = 6  # LM iterations per window optimisation.
-    ba_solver: str = "numpy"  # numpy (own Schur LM, reference) | gtsam (factor graph, GenericStereoFactor3D).
-    ba_gauge: str = "fix"  # gtsam only: fix (oldest keyframe constant) | prior (oldest tied to its marginal).
-
-    def __post_init__(self) -> None:
-        """Validate option names.
-
-        Raises:
-            ValueError: If an option has an unknown value.
-        """
-        choices = {
-            "anchor_param": ("xyz", "inverse_depth"),
-            "noise_model": ("fixed", "adaptive"),
-            "rig_mode": ("rigid", "independent", "averaged"),
-            "pose_method": ("pnp", "umeyama3d", "mahalanobis3d", "soft"),
-            "ba_solver": ("numpy", "gtsam"),
-            "ba_gauge": ("fix", "prior"),
-        }  # Allowed values.
-        for name, allowed in choices.items():  # Check each option.
-            if getattr(self, name) not in allowed:
-                raise ValueError(f"odometry.{name} must be one of {allowed}, got '{getattr(self, name)}'")
-        object.__setattr__(self, "noise_bounds_px", tuple(float(v) for v in self.noise_bounds_px))  # YAML lists -> tuple.
+    loop_closure: bool = False  # Loop closure off by default.
+    loop: dict[str, Any] = field(default_factory=dict)  # LoopClosureConfig fields.
+    max_depth_baselines: float = 0.0  # Depth gate (0 = off).
+    anchor_pose_inflation: bool = False  # Pose uncertainty into new point observations.
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any] | None) -> OdometryConfig:
@@ -142,12 +124,14 @@ class Keyframe:
         view: Left image with identifier (so the front end can reuse cached features).
         depth: Stereo depth map of the left image, metres, NaN where invalid.
         world_from_camera: Pose T_world_kf.
+        dynamic_mask: Mask of potentially moving objects in the keyframe image (None when masking is off).
     """
 
     frame_index: int  # Source frame.
     view: ImageView  # Left image.
     depth: Float32Array  # Depth map.
     world_from_camera: FloatArray  # Pose.
+    dynamic_mask: BoolArray | None = None  # Movable-object mask.
 
 
 @dataclass(frozen=True)
@@ -157,10 +141,12 @@ class TrackingResult:
     Attributes:
         world_from_camera: Estimated pose T_world_cam of the left camera.
         stats: Measurements recorded for this frame.
+        debug: Correspondences and inliers behind the pose, for visualisation (None on the first frame).
     """
 
     world_from_camera: FloatArray  # Pose estimate.
     stats: FrameStats  # Measurements.
+    debug: FrameDebug | None = None  # Visualisation only.
 
 
 def _elapsed_ms(start: float) -> float:
@@ -184,6 +170,7 @@ class StereoVisualOdometry:
         matcher: FeatureMatcher,
         depth_estimator: DepthEstimator,
         config: OdometryConfig | None = None,
+        masker: DynamicMasker | None = None,
     ) -> None:
         """Wire the pipeline together.
 
@@ -192,6 +179,7 @@ class StereoVisualOdometry:
             matcher: Front end under test.
             depth_estimator: Fixed stereo depth source.
             config: Back-end settings; defaults are used when omitted.
+            masker: Segmentation of movable objects (used only with ``dynamic_mask``).
         """
         self._camera = camera  # Camera model.
         self._camera_matrix = camera.intrinsic_matrix  # Cached K.
@@ -199,6 +187,7 @@ class StereoVisualOdometry:
         self._depth_estimator = depth_estimator  # Depth source.
         self._config = config or OdometryConfig()  # Settings.
         self._pose_estimator = PnPPoseEstimator(self._config.pnp)  # PnP solver.
+        self._masker = masker if self._config.dynamic_mask else None  # Movable-object masking.
         self._keyframe_policy = KeyframePolicy(self._config.keyframe)  # Keyframe policy.
         self._keyframe: Keyframe | None = None  # No keyframe until the first frame arrives.
         self._last_pose = np.eye(4, dtype=np.float64)  # Pose of the previous frame, T_world_prev.
@@ -257,12 +246,13 @@ class StereoVisualOdometry:
             return self._initialize(frame)  # Becomes the first keyframe at the origin.
         return self._track(frame)  # Normal tracking.
 
-    def _create_keyframe(self, frame: StereoFrame, world_from_camera: FloatArray) -> float:
+    def _create_keyframe(self, frame: StereoFrame, world_from_camera: FloatArray, dynamic_mask: BoolArray | None = None) -> float:
         """Make ``frame`` the new keyframe, computing its stereo depth.
 
         Args:
             frame: Frame to promote.
             world_from_camera: Its pose T_world_cam.
+            dynamic_mask: Movable-object mask of the frame, if masking is on.
 
         Returns:
             Time spent computing depth, in milliseconds.
@@ -270,7 +260,9 @@ class StereoVisualOdometry:
         start = time.perf_counter()  # Time the depth computation.
         depth = self._depth_estimator.compute(frame.left, frame.right, self._camera)  # Dense depth for the left image.
         depth_ms = _elapsed_ms(start)  # Stop the timer.
-        self._keyframe = Keyframe(frame.index, ImageView(frame.index, frame.left), depth, world_from_camera.copy())  # Store the keyframe.
+        self._keyframe = Keyframe(
+            frame.index, ImageView(frame.index, frame.left), depth, world_from_camera.copy(), dynamic_mask
+        )  # Store the keyframe.
         self._num_keyframes += 1  # Count it.
         return depth_ms  # Report the cost.
 
@@ -285,7 +277,8 @@ class StereoVisualOdometry:
         """
         start = time.perf_counter()  # Time the whole step.
         pose = np.eye(4, dtype=np.float64)  # World frame = first camera frame.
-        depth_ms = self._create_keyframe(frame, pose)  # First keyframe.
+        first_mask = self._masker.mask(frame.left) if self._masker is not None else None  # Movable objects in the first frame.
+        depth_ms = self._create_keyframe(frame, pose, first_mask)  # First keyframe.
         self._last_pose = pose  # Seed the motion model.
         self._trajectory.append(frame.timestamp, pose)  # Record the pose.
         stats = FrameStats(  # Nothing is matched on the first frame.
@@ -343,6 +336,14 @@ class StereoVisualOdometry:
         match_start = time.perf_counter()  # Time the front end.
         matches = self._matcher.match(keyframe.view, ImageView(frame.index, frame.left))  # Keyframe -> current correspondences.
         self._matcher.synchronize()  # Wait for GPU work so the timing is honest.
+        dynamic_rejected, current_mask = 0, None  # Movable-object filtering (off by default).
+        if self._masker is not None:  # Drop matches on people and vehicles in either image.
+            current_mask = self._masker.mask(frame.left)  # Current frame.
+            on_dynamic = pixels_in_mask(current_mask, matches.points_b)  # Lands on a movable object now...
+            if keyframe.dynamic_mask is not None:  # ...or came from one in the keyframe.
+                on_dynamic |= pixels_in_mask(keyframe.dynamic_mask, matches.points_a)
+            dynamic_rejected = int(on_dynamic.sum())  # Count them.
+            matches = matches.subset(~on_dynamic)  # Keep static matches.
         match_ms = _elapsed_ms(match_start)  # Front-end time.
 
         pose_start = time.perf_counter()  # Time lifting + PnP.
@@ -356,19 +357,14 @@ class StereoVisualOdometry:
             disparity = self._camera.fx * self._camera.baseline / points_3d[:, 2]  # d = fx B / Z.
             covariances = triangulation_covariance(matches.points_a[valid], disparity, self._camera, self._config.stereo_sigma_px)  # (M, 3, 3).
         estimate = self._pose_estimator.estimate(  # Robust PnP (+ optional covariance-weighted LM).
-            points_3d,
-            matches.points_b[valid].astype(np.float64),
-            self._camera_matrix,
-            prior,
-            covariances=covariances,
-            pixel_sigma=self._config.stereo_sigma_px,  # One noise model for triangulation covariance and LM weighting.
+            points_3d, matches.points_b[valid].astype(np.float64), self._camera_matrix, prior, covariances=covariances
         )
         pose_ms = _elapsed_ms(pose_start)  # Pose time.
 
         if estimate.success:  # PnP found a well-supported pose.
             pose = keyframe.world_from_camera @ invert_pose(estimate.camera_from_reference)  # T_world_cur = T_world_kf @ T_kf_cur.
         else:  # Tracking failure.
-            pose = predicted_pose  # Coast on the motion model.
+            pose = orthonormalize_pose(predicted_pose)  # Coast on the motion model. Re-orthonormalised so long coasts stay on SO(3).
             self._num_failures += 1  # Count the failure.
         self._velocity = invert_pose(self._last_pose) @ pose  # Update the motion model (unchanged on failure).
         self._last_pose = pose  # Remember for the next prediction.
@@ -379,7 +375,7 @@ class StereoVisualOdometry:
             estimate.num_inliers,
             frames_since,  # T_kf_cur, support, age.
         )
-        depth_ms = self._create_keyframe(frame, pose) if insert else 0.0  # Depth is only needed for keyframes.
+        depth_ms = self._create_keyframe(frame, pose, current_mask) if insert else 0.0  # Depth is only needed for keyframes.
         total_ms = _elapsed_ms(start)  # Stop before measurement-only work below.
 
         ratio = (  # Front-end quality metric, excluded from runtime.
@@ -402,5 +398,32 @@ class StereoVisualOdometry:
             pose_ms=pose_ms,
             depth_ms=depth_ms,
             total_ms=total_ms,  # Timings.
+            dynamic_rejected=dynamic_rejected,  # Matches dropped on movable objects.
         )
-        return TrackingResult(pose, stats)  # Report.
+        return TrackingResult(pose, stats, self._debug(keyframe, matches, points_3d, valid, estimate, pose))  # Report.
+
+    @staticmethod
+    def _debug(
+        keyframe: Keyframe, matches: Correspondences, points_3d: FloatArray, valid: BoolArray, estimate: PoseEstimate, pose: FloatArray
+    ) -> FrameDebug:
+        """Package the keyframe -> current correspondences for visualisation.
+
+        Args:
+            keyframe: Keyframe the frame was tracked against.
+            matches: Keyframe -> current matches.
+            points_3d: (M, 3) keyframe-frame points of the matches with depth.
+            valid: (N,) which matches have depth.
+            estimate: PnP result over the valid matches.
+            pose: Final T_world_cur.
+
+        Returns:
+            Debug record.
+        """
+        camera_from_keyframe = invert_pose(pose) @ keyframe.world_from_camera  # T_cur_kf.
+        points = np.full((len(matches), 3), np.nan)  # Current-camera points.
+        points[valid] = points_3d @ camera_from_keyframe[:3, :3].T + camera_from_keyframe[:3, 3]  # Move them.
+        inliers = np.zeros(len(matches), dtype=bool)  # Over all matches.
+        if estimate.success:  # Inliers only mean something for a found pose.
+            mask = estimate.refined_inlier_mask if estimate.refined_inlier_mask is not None else estimate.inlier_mask  # Best set.
+            inliers[np.flatnonzero(valid)[mask]] = True  # Map back.
+        return FrameDebug(keyframe.frame_index, matches.points_a, matches.points_b, None, points, inliers)  # Record.

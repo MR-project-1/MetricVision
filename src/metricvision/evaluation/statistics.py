@@ -1,100 +1,105 @@
-"""Paired statistics for comparing two methods on the same sequence.
+"""Paired statistics for comparing two VO configurations on the same data.
 
-KITTI: the devkit segments (start frame, length) are identical for every method, so per-segment errors form paired
-samples. A Wilcoxon signed-rank test asks whether one method's errors are systematically lower; a bootstrap over
-segments gives a confidence interval of the mean difference. Segments overlap (start frames 10 apart), so samples are
-not independent; the block bootstrap resamples whole start frames to respect that, and the p-value should be read as
-indicative.
+Per-pose or per-segment errors of two runs on the same sequence are paired (same timestamps / same segments).
+Consecutive errors are strongly autocorrelated, so naive i.i.d. tests overstate significance. We report:
+
+* the paired Wilcoxon signed-rank test on block means (blocks of ``block`` consecutive pairs, which removes most of
+  the autocorrelation), and
+* a moving-block bootstrap 95% confidence interval of the mean difference (``b - a``) and of the ratio of RMSEs.
+
+A difference is called significant only when the CI of the mean difference excludes zero *and* p < 0.05.
 """
 
 from __future__ import annotations  # Postponed evaluation of type hints.
 
 from dataclasses import asdict, dataclass  # Result container.
 
-import numpy as np  # Maths.
-from scipy import stats  # Wilcoxon test.
+import numpy as np  # Arrays.
+from scipy.stats import wilcoxon  # Signed-rank test.
+
+from metricvision.core.types import FloatArray  # Shared types.
 
 
 @dataclass(frozen=True)
 class PairedComparison:
-    """Comparison of method B against method A on paired samples (negative difference = B better).
+    """Comparison of paired errors a (baseline) and b (candidate).
 
     Attributes:
-        mean_a: Mean error of A.
-        mean_b: Mean error of B.
-        mean_diff: Mean of (B - A).
-        ci_low: Lower bound of the 95 % bootstrap CI of mean_diff.
+        n: Number of pairs.
+        mean_a: Mean of a.
+        mean_b: Mean of b.
+        mean_diff: Mean of b - a (negative = b better).
+        ci_low: Lower bound of the 95% block-bootstrap CI of mean_diff.
         ci_high: Upper bound.
-        p_value: Two-sided Wilcoxon signed-rank p-value.
-        win_rate: Fraction of samples where B < A.
-        num_samples: Paired samples.
+        rmse_ratio: RMSE(b) / RMSE(a).
+        rmse_ratio_ci_low: Lower 95% bound of that ratio.
+        rmse_ratio_ci_high: Upper bound.
+        p_value: Wilcoxon signed-rank p-value on block means.
+        significant: CI excludes zero and p < 0.05.
+        block: Block length used.
     """
 
+    n: int
     mean_a: float
     mean_b: float
     mean_diff: float
     ci_low: float
     ci_high: float
+    rmse_ratio: float
+    rmse_ratio_ci_low: float
+    rmse_ratio_ci_high: float
     p_value: float
-    win_rate: float
-    num_samples: int
+    significant: bool
+    block: int
 
-    def to_dict(self) -> dict[str, float | int]:
-        """Return a plain dictionary.
+    def to_dict(self) -> dict[str, float | int | bool]:
+        """Plain dictionary.
 
         Returns:
-            Fields.
+            Field name -> value mapping.
         """
         return asdict(self)
 
 
-def paired_comparison(
-    errors_a: np.ndarray, errors_b: np.ndarray, blocks: np.ndarray | None = None, resamples: int = 2000, seed: int = 0
-) -> PairedComparison:
-    """Wilcoxon signed-rank test and (block) bootstrap CI of the mean paired difference.
+def paired_comparison(a: FloatArray, b: FloatArray, block: int = 20, resamples: int = 2000, seed: int = 0) -> PairedComparison:
+    """Compare paired error sequences.
 
     Args:
-        errors_a: (N,) errors of the reference method.
-        errors_b: (N,) errors of the compared method (same samples).
-        blocks: (N,) block label per sample (e.g. segment start frame) for the block bootstrap; None = i.i.d.
+        a: (N,) errors of the baseline.
+        b: (N,) errors of the candidate (same order).
+        block: Block length (pairs) for the block bootstrap and the block means.
         resamples: Bootstrap resamples.
         seed: Random seed.
 
     Returns:
         The comparison.
+
+    Raises:
+        ValueError: If the inputs differ in length or are too short.
     """
-    a, b = np.asarray(errors_a, dtype=np.float64), np.asarray(errors_b, dtype=np.float64)
+    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+    if a.shape != b.shape or a.ndim != 1:
+        raise ValueError("paired errors must be 1-D arrays of equal length")
     ok = np.isfinite(a) & np.isfinite(b)
     a, b = a[ok], b[ok]
-    diff = b - a
-    if diff.size < 5:
-        return PairedComparison(
-            float(np.mean(a)) if a.size else float("nan"),
-            float(np.mean(b)) if b.size else float("nan"),
-            float("nan"),
-            float("nan"),
-            float("nan"),
-            float("nan"),
-            float("nan"),
-            int(diff.size),
-        )
-    p_value = float(stats.wilcoxon(diff, zero_method="zsplit").pvalue) if np.any(diff != 0) else 1.0
+    n = a.size
+    if n < 4:
+        raise ValueError("need at least 4 pairs")
+    block = int(max(1, min(block, n // 4)))
+    d = b - a
     rng = np.random.default_rng(seed)
-    labels = np.asarray(blocks)[ok] if blocks is not None else np.arange(diff.size)
-    unique = np.unique(labels)
-    groups = [np.flatnonzero(labels == u) for u in unique]
-    means = np.empty(resamples)
-    for i in range(resamples):  # Resample whole blocks.
-        pick = rng.integers(0, len(groups), len(groups))
-        idx = np.concatenate([groups[j] for j in pick])
-        means[i] = diff[idx].mean()
+    num_blocks = int(np.ceil(n / block))
+    starts = rng.integers(0, n - block + 1, size=(resamples, num_blocks))
+    index = (starts[:, :, None] + np.arange(block)).reshape(resamples, -1)[:, :n]
+    boot_diff = d[index].mean(axis=1)
+    boot_ratio = np.sqrt((b[index] ** 2).mean(axis=1)) / np.maximum(np.sqrt((a[index] ** 2).mean(axis=1)), 1e-15)
+    lo, hi = np.percentile(boot_diff, [2.5, 97.5])
+    rlo, rhi = np.percentile(boot_ratio, [2.5, 97.5])
+    usable = (n // block) * block
+    block_means = d[:usable].reshape(-1, block).mean(axis=1)
+    p = float(wilcoxon(block_means).pvalue) if block_means.size >= 6 and np.any(block_means != 0) else float("nan")
+    rmse_ratio = float(np.sqrt(np.mean(b**2)) / max(np.sqrt(np.mean(a**2)), 1e-15))
+    significant = bool((lo > 0 or hi < 0) and np.isfinite(p) and p < 0.05)
     return PairedComparison(
-        mean_a=float(a.mean()),
-        mean_b=float(b.mean()),
-        mean_diff=float(diff.mean()),
-        ci_low=float(np.percentile(means, 2.5)),
-        ci_high=float(np.percentile(means, 97.5)),
-        p_value=p_value,
-        win_rate=float(np.mean(diff < 0)),
-        num_samples=int(diff.size),
+        int(n), float(a.mean()), float(b.mean()), float(d.mean()), float(lo), float(hi), rmse_ratio, float(rlo), float(rhi), p, significant, block
     )

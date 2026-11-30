@@ -2,8 +2,8 @@
 
 from __future__ import annotations  # Postponed evaluation of type hints.
 
-from collections.abc import Mapping  # Input type hints.
-from dataclasses import asdict, dataclass, field, fields, replace  # Immutable configs and copy-with-changes.
+from collections.abc import Mapping, Sequence  # Input type hints.
+from dataclasses import asdict, dataclass, field, replace  # Immutable configs and copy-with-changes.
 from pathlib import Path  # Filesystem paths.
 from typing import Any  # Loosely typed YAML content.
 
@@ -16,6 +16,9 @@ SHARED_MATCHER_PARAMS = (
     "ratio",
     "mutual_check",
 )  # Parameters every matcher accepts; kept when --matcher overrides the config.
+
+
+COMPONENT_SECTIONS = ("dataset", "matcher", "depth", "stereo_frontend", "prior_depth", "dynamic_masker")  # Sections with name + params.
 
 
 @dataclass(frozen=True)
@@ -60,6 +63,8 @@ class ExperimentConfig:
         pipeline: ``"dense"`` (pairwise matcher + SGBM keyframe VO) or ``"sparse"`` (stereo front end, frame-to-frame VO).
         stereo_frontend: Which sparse stereo front end to use when ``pipeline == "sparse"``.
         run_name: Output folder name; defaults to the front-end name.
+        prior_depth: Monocular depth network supplying windowed-BA depth priors (sparse pipeline, ``odometry.depth_prior``).
+        dynamic_masker: Segmentation network masking movable objects (``odometry.dynamic_mask``).
     """
 
     dataset: ComponentConfig  # Dataset selection.
@@ -70,6 +75,8 @@ class ExperimentConfig:
     max_frames: int | None = None  # Frame cap.
     pipeline: str = "dense"  # Which VO pipeline to run.
     stereo_frontend: ComponentConfig = field(default_factory=lambda: ComponentConfig("fast_orb_klt"))  # Sparse front end.
+    prior_depth: ComponentConfig = field(default_factory=lambda: ComponentConfig("depth_anything_v2"))  # Monocular depth network for BA priors.
+    dynamic_masker: ComponentConfig = field(default_factory=lambda: ComponentConfig("segformer_cityscapes"))  # Movable-object segmentation.
     run_name: str | None = None  # Output folder override.
 
     def __post_init__(self) -> None:
@@ -117,9 +124,11 @@ class ExperimentConfig:
             odometry=OdometryConfig.from_dict(data.get("odometry")),  # Defaults if missing.
             output_dir=Path(data.get("output_dir", "results")),  # Defaults to ./results.
             max_frames=int(max_frames) if max_frames is not None else None,  # None means "all frames".
-            pipeline=str(data.get("pipeline", "sparse")),  # The sparse rigid-rig pipeline is the method; dense is a baseline.
+            pipeline=str(data.get("pipeline", "dense")),  # Dense by default.
             stereo_frontend=ComponentConfig.from_dict(data.get("stereo_frontend") or {"name": "fast_orb_klt"}),  # Sparse front end.
             run_name=data.get("run_name"),  # Optional folder name.
+            prior_depth=ComponentConfig.from_dict(data.get("prior_depth") or {"name": "depth_anything_v2"}),  # Prior network.
+            dynamic_masker=ComponentConfig.from_dict(data.get("dynamic_masker") or {"name": "segformer_cityscapes"}),  # Masking network.
         )
 
     @classmethod
@@ -151,6 +160,13 @@ class ExperimentConfig:
         run_name: str | None = None,
         anchor: str | None = None,
         sequence: str | None = None,
+        depth: str | None = None,
+        window: int | None = None,
+        depth_prior: bool | None = None,
+        stereo_frontend: str | None = None,
+        calibration: str | None = None,
+        dynamic_mask: bool | None = None,
+        dynamic_gate: bool | None = None,
     ) -> ExperimentConfig:
         """Return a copy with command-line overrides applied.
 
@@ -168,6 +184,14 @@ class ExperimentConfig:
             run_name: Output folder name.
             anchor: Sparse-pipeline point anchoring (``previous``, ``birth`` or ``fused``).
             sequence: Dataset sequence id for loaders that take one (KITTI: ``00``-``21``).
+            depth: Depth estimator of the dense pipeline; reuses ``prior_depth`` params when the names match.
+            window: Windowed-BA size for the sparse pipeline (0 disables).
+            depth_prior: Enable/disable monocular depth priors in the windowed BA.
+            stereo_frontend: Sparse-pipeline front end (``fast_orb_klt`` classical, ``superpoint_lightglue`` learned);
+                its params are kept (the learned front end extends the classical one and accepts them).
+            calibration: Rig calibration YAML for datasets that take one (the wheelchair rosbags).
+            dynamic_mask: Enable/disable semantic masking of movable objects.
+            dynamic_gate: Enable/disable the geometric dynamic/occlusion gate (sparse pipeline).
 
         Returns:
             The updated configuration.
@@ -191,58 +215,77 @@ class ExperimentConfig:
             config = replace(config, odometry=replace(config.odometry, pnp=replace(config.odometry.pnp, refine=refine)))  # Nested replace.
         if sequence is not None:  # Pick another sequence of the same dataset.
             config = replace(config, dataset=ComponentConfig(config.dataset.name, {**config.dataset.params, "sequence": sequence}))  # Replace it.
+        if depth is not None and depth != config.depth.name:  # Swap the dense pipeline's depth source.
+            params = config.prior_depth.params if depth == config.prior_depth.name else {}  # Network settings live in prior_depth.
+            config = replace(config, depth=ComponentConfig(depth, dict(params)))  # Replace it.
+        if window is not None:  # Windowed BA size.
+            config = replace(config, odometry=replace(config.odometry, window_size=window))  # Nested replace.
+        if depth_prior is not None:  # Depth priors on/off.
+            config = replace(config, odometry=replace(config.odometry, depth_prior=depth_prior))  # Nested replace.
+        if dynamic_mask is not None:  # Semantic masking on/off.
+            config = replace(config, odometry=replace(config.odometry, dynamic_mask=dynamic_mask))  # Nested replace.
+        if dynamic_gate is not None:  # Geometric gate on/off.
+            config = replace(config, odometry=replace(config.odometry, dynamic_gate=dynamic_gate))  # Nested replace.
         if anchor is not None:  # Switch sparse point anchoring (for ablations).
             config = replace(config, odometry=replace(config.odometry, sparse_point_anchor=anchor))  # Nested replace.
+        if stereo_frontend is not None and stereo_frontend != config.stereo_frontend.name:  # Classical <-> learned.
+            config = replace(config, stereo_frontend=ComponentConfig(stereo_frontend, dict(config.stereo_frontend.params)))
+        if calibration is not None:  # Another rig file (e.g. a freshly calibrated one for a new recording).
+            config = replace(config, dataset=ComponentConfig(config.dataset.name, {**config.dataset.params, "calibration": calibration}))
         if run_name is not None:  # Name the output folder.
             config = replace(config, run_name=run_name)  # Set it.
         return config  # Updated copy (the original is untouched).
 
-    def with_settings(self, assignments: list[str] | tuple[str, ...]) -> ExperimentConfig:
-        """Return a copy with generic ``section.key=value`` overrides applied (``--set`` on the command line).
+    def with_settings(self, settings: Sequence[str]) -> ExperimentConfig:
+        """Apply generic ``section.key=value`` overrides (``--set``), e.g. ``odometry.window_solver=gtsam``,
+        ``odometry.pnp.ransac=stereo``, ``odometry.loop.descriptor=dinov2`` or ``dataset.baseline_scale=1.01``.
 
-        Values are parsed as YAML (``true``, ``0.3``, ``[0.1, 2.0]``, ``stereo``). Paths:
-
-        * ``odometry.<key>``, ``odometry.pnp.<key>``, ``odometry.keyframe.<key>``: back-end settings;
-        * ``dataset.<key>``, ``matcher.<key>``, ``depth.<key>``, ``stereo_frontend.<key>``: constructor params
-          (``<section>.name=...`` switches the component);
-        * ``max_frames``, ``pipeline``, ``run_name``, ``output_dir``: top-level options.
+        Values are parsed as YAML (numbers, booleans, lists). The result is re-parsed with ``from_dict``, so unknown
+        keys fail loudly.
 
         Args:
-            assignments: Strings of the form ``a.b=value``.
+            settings: ``dotted.key=value`` strings.
 
         Returns:
             The updated configuration.
 
         Raises:
-            ValueError: If an assignment is malformed or names an unknown key.
+            ValueError: If an entry has no ``=``.
         """
-        config = self  # Start from the current config.
-        for assignment in assignments:  # Apply in order.
-            key, sep, raw = assignment.partition("=")  # Split once.
-            if not sep or not key.strip():
-                raise ValueError(f"--set expects section.key=value, got '{assignment}'")
-            path, value = key.strip().split("."), yaml.safe_load(raw)  # YAML-typed value.
-            section = path[0]
-            if section == "odometry":  # Nested frozen dataclasses.
-                data = asdict(config.odometry)  # Plain nested dict.
-                target = data
-                for part in path[1:-1]:  # Descend into pnp/keyframe.
-                    if part not in target or not isinstance(target[part], dict):
-                        raise ValueError(f"Unknown odometry section '{part}' in '{assignment}'")
-                    target = target[part]
-                if len(path) < 2 or path[-1] not in target:  # Unknown key: fail loudly instead of ignoring.
-                    raise ValueError(f"Unknown setting '{key}'")
-                target[path[-1]] = value
-                config = replace(config, odometry=OdometryConfig.from_dict(data))
-            elif section in ("dataset", "matcher", "depth", "stereo_frontend") and len(path) == 2:  # Component params.
-                component: ComponentConfig = getattr(config, section)
-                if path[1] == "name":
-                    updated = ComponentConfig(str(value), component.params)
-                else:
-                    updated = ComponentConfig(component.name, {**component.params, path[1]: value})
-                config = replace(config, **{section: updated})
-            elif len(path) == 1 and section in {f.name for f in fields(config)} and section not in ("odometry",):  # Top level.
-                config = replace(config, **{section: Path(value) if section == "output_dir" else value})
-            else:
-                raise ValueError(f"Unknown setting '{key}'")
-        return config  # Updated copy.
+        if not settings:
+            return self
+        data = self.to_dict()
+        for item in settings:
+            if "=" not in item:
+                raise ValueError(f"--set expects section.key=value, got '{item}'")
+            key, raw = item.split("=", 1)
+            *parents, leaf = key.strip().split(".")
+            if len(parents) == 1 and parents[0] in COMPONENT_SECTIONS and leaf != "name":  # dataset.root -> dataset.params.root.
+                parents = [parents[0], "params"]
+            node = data
+            for part in parents:
+                node = node.setdefault(part, {})
+            node[leaf] = yaml.safe_load(raw)
+        return ExperimentConfig.from_dict(data)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Nested dictionary that ``from_dict`` parses back to an equal config.
+
+        Returns:
+            The mapping.
+        """
+        odometry = asdict(self.odometry)
+        component = lambda c: {"name": c.name, "params": dict(c.params)}  # noqa: E731
+        return {
+            "dataset": component(self.dataset),
+            "matcher": component(self.matcher),
+            "depth": component(self.depth),
+            "odometry": odometry,
+            "output_dir": str(self.output_dir),
+            "max_frames": self.max_frames,
+            "pipeline": self.pipeline,
+            "stereo_frontend": component(self.stereo_frontend),
+            "run_name": self.run_name,
+            "prior_depth": component(self.prior_depth),
+            "dynamic_masker": component(self.dynamic_masker),
+        }

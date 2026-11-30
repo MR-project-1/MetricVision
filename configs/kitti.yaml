@@ -2,7 +2,7 @@
 # Run: uv run metricvision run configs/kitti.yaml --dataset-root /data/kitti
 output_dir: results  # Results go to results/<dataset tag>/<matcher>/.
 max_frames: null  # null = process every frame.
-pipeline: sparse  # "sparse": stereo front end + rigid-rig VO (the method); "dense": ORB/SIFT + SGBM keyframe VO (baseline only).
+pipeline: dense  # "dense": matcher + SGBM keyframe VO; "sparse": stereo_frontend + frame-to-frame VO (override with --pipeline).
 
 dataset:
   name: kitti  # KITTI odometry loader (images are pre-rectified).
@@ -21,13 +21,24 @@ stereo_frontend:  # Used when pipeline is sparse: FAST + ORB stereo matching, KL
   name: fast_orb_klt
   params:
     max_features: 1500  # Target number of tracked stereo pairs.
-    replenish_fraction: 0.7  # Re-detect when tracks drop below this fraction of max_features (runtime knob).
     fast_threshold: 15  # FAST corner threshold.
     circular_tolerance_px: 1.0  # Closing error allowed in the circular check.
     epipolar_tolerance_px: 1.5  # Row difference allowed between left and right.
-    stereo_matcher: orb  # orb (descriptor + ratio test) | klt (sub-pixel KLT along the epipolar line, L->R->L checked).
-    corner_score: fast  # fast | min_eig (Shi-Tomasi score: better-conditioned KLT windows).
-    fast_threshold_min: null  # e.g. 5: low-threshold FAST top-up in grid cells the main threshold leaves empty.
+
+prior_depth:  # Monocular metric depth network: windowed-BA priors (--depth-prior) and mono VO (--pipeline dense --depth depth_anything_v2).
+  name: depth_anything_v2  # Depth Anything V2 metric head; needs `uv sync --extra learned`.
+  params:
+    variant: outdoor  # indoor (Hypersim, <= 20 m) or outdoor (Virtual KITTI 2, <= 80 m).
+    size: small  # ~25M parameters, fp16: well under 1 GB of VRAM.
+    input_size: 392  # Short side of the network input (multiple of 14).
+    max_depth: 80.0  # Ignore predictions beyond this.
+
+dynamic_masker:  # Segmentation of movable objects (people, riders, vehicles), used with --dynamic-mask.
+  name: segformer_cityscapes  # SegFormer trained on Cityscapes (needs `uv sync --extra learned`).
+  params:
+    model: nvidia/segformer-b0-finetuned-cityscapes-1024-1024  # ~4M parameters, ~170 MiB VRAM in fp16.
+    input_height: 384  # Network input height (rounded to /32).
+    dilate_px: 8  # Grow the mask to cover object boundaries.
 
 depth:
   name: sgbm  # Fixed stereo depth source.
@@ -41,25 +52,32 @@ odometry:
   essential_threshold_px: 1.0  # Inlier threshold for the front-end quality metric.
   stereo_sigma_px: 0.5  # Pixel/disparity noise for triangulation covariance (weights the LM).
   sparse_point_anchor: fused  # Sparse only: previous (frame-to-frame) | birth (keep first 3D) | fused (inverse-covariance fusion).
-  anchor_param: xyz  # Birth/fused anchors: xyz (Gaussian world point) | inverse_depth (1-D fusion on the birth ray).
-  anchor_pose_inflation: false  # Add the LM pose covariance to new point observations (stops over-confident anchors).
-  noise_model: fixed  # fixed (stereo_sigma_px) | adaptive (re-estimated from whitened LM residuals).
-  max_depth_baselines: 0  # Depth gate for pose estimation in baselines (0 = off; heuristic baseline for covariance weighting).
-  realign_every: 0  # Re-align tracks >= realign_min_age frames old against their birth template every N frames (0 = off; 5 is a good value).
-  rig_mode: rigid  # rigid (one pose, both images) | independent (per-camera PnP, implied extrinsic logged) | averaged (SE(3) mean).
-  pose_method: pnp  # pnp (rig LM) | umeyama3d | mahalanobis3d | soft  (alternative estimators on the same RANSAC inliers).
-  ba_window: 0  # Sliding-window bundle adjustment over this many keyframes (0 = off; 5-7 typical).
-  ba_keyframe_every: 3  # Keyframe every N frames...
-  ba_min_translation_m: 3.0  # ...or after this much motion (car: ~1 m per frame).
-  ba_solver: numpy  # numpy (own Schur LM) | gtsam (GTSAM factor graph, GenericStereoFactor3D; --extra industrial).
-  ba_gauge: fix  # gtsam: fix (oldest keyframe constant) | prior (tied to its marginal: approximate marginalisation).
+  window_size: 0  # Sparse only: sliding-window BA keyframes (e.g. 5 with --window 5); 0 disables.
+  window_keyframe_interval: 3  # A BA keyframe every this many frames.
+  depth_prior: false  # Sparse only: gated monocular depth priors in the BA (--depth-prior).
+  depth_prior_rel_sigma: 0.1  # Prior std as a fraction of depth.
+  depth_prior_scale_align: true  # Rescale network depth to the stereo scale per keyframe.
+  dynamic_mask: false  # Mask people and vehicles: no features detected/tracked there (--dynamic-mask).
+  dynamic_gate: false  # Sparse only: drop tracks whose new stereo point disagrees with their landmark (--dynamic-gate).
+  dynamic_gate_chi2: 16.27  # Mahalanobis threshold of that test (chi^2, 3 dof, 99.9%).
+  window_solver: numpy  # Sparse only: numpy (our Schur LM) | gtsam (same factors in GTSAM; needs the factorgraph extra).
+  window_gauge: fix  # fix (oldest keyframe constant) | prior (GTSAM: prior from its previous marginal covariance).
+  max_depth_baselines: 0  # Sparse only (RQ2 baseline): ignore points farther than N baselines in pose estimation (0 = off; e.g. 40).
+  anchor_pose_inflation: false  # Sparse only: add the pose covariance to new point observations (keeps fused anchors consistent).
+  rig_mode: rigid  # Sparse only (RQ1): rigid | independent (left/right poses separately) | averaged (SE(3) mean of both).
+  loop_closure: false  # Sparse only: place recognition + PnP verification + GTSAM pose graph (writes trajectory_loop.tum).
+  loop:  # Loop-closure settings (used with loop_closure: true).
+    descriptor: thumbnail  # thumbnail (no network) | dinov2 (DINOv2-small CLS token; needs the learned extra).
+    keyframe_interval: 3  # A loop keyframe every this many frames.
+    min_frame_gap: 150  # Candidates must be at least this many frames older.
+    min_similarity: 0.85  # Global-descriptor cosine similarity (DINOv2: try ~0.7).
+    min_inliers: 40  # Verified PnP inliers needed.
   pnp:
     reprojection_error_px: 2.0  # PnP RANSAC inlier threshold.
     iterations: 200  # PnP RANSAC iterations.
     min_inliers: 15  # Below this, the frame counts as a tracking failure.
     refine: lm  # none | opencv (cv2.solvePnPRefineLM) | lm (covariance-weighted rigid-rig LM, analytic Jacobians).
-    ransac: opencv  # opencv (solvePnPRansac, left image) | stereo (AP3P + MSAC on the (u_l, v_l, u_r) rig residual) | colmap_rig (pycolmap GP3P LO-RANSAC).
-    lm_pixel_sigma: null  # null = share stereo_sigma_px (one noise model); 1.0 reproduces the mid-report runs.
+    ransac: opencv  # opencv (left-image PnP RANSAC) | stereo (P3P + MSAC on the stereo residual u_l, v_l, u_r).
   keyframe:
     min_inliers: 100  # New keyframe when inliers drop below this.
     max_translation_m: 3.0  # ...or after this much motion (car scale, ~1 m per frame).
