@@ -61,6 +61,11 @@ def plot_main() -> None:
     _exec("metricvision.ros.vo_plot")
 
 
+def dashboard_main() -> None:
+    """Exec the live dashboard (depth heat map, people mask, VO view, comparison graph, recording)."""
+    _exec("metricvision.ros.vo_dashboard")
+
+
 def _exec(module: str) -> None:
     """Replace this process with ``<uv env python> -m <module> <ROS arguments>`` in the repository root."""
     root = repo_root()

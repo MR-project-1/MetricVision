@@ -257,19 +257,32 @@ class SuperPointLightGlueStereoFrontend(FastOrbKltFrontend):
 
     name = "superpoint_lightglue"  # Output folder name.
 
-    def __init__(self, max_keypoints: int = 2048, min_confidence: float = 0.2, prediction_gate_px: float = 40.0, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        max_keypoints: int = 2048,
+        min_confidence: float = 0.2,
+        prediction_gate_px: float = 40.0,
+        keypoint_threshold: float = 0.005,
+        keep_unrefined: bool = False,
+        **kwargs: Any,
+    ) -> None:
         """Configure the learned front end (rig/KLT settings are shared with ``fast_orb_klt``).
 
         Args:
             max_keypoints: SuperPoint budget per image.
             min_confidence: LightGlue matches below this confidence are dropped.
             prediction_gate_px: Temporal matches must land within this distance of the motion prediction.
+            keypoint_threshold: SuperPoint detection threshold (lower = more keypoints; 0.005 finds only 150-550 per
+                640x480 image on the wheelchair's indoor scenes).
+            keep_unrefined: Keep a learned match at pixel accuracy when its KLT sub-pixel refinement fails, instead
+                of dropping it (refinement fails for ~45 % of the matches on the wheelchair, leaving ~50 tracks).
             **kwargs: ``FastOrbKltFrontend`` settings (max_features, epipolar_tolerance_px, disparity range, KLT window...).
         """
         kwargs.pop("fast_threshold", None)  # Classical-only option: ignore if the config carries it.
         kwargs.pop("circular_tolerance_px", None)  # Replaced by the prediction gate.
         super().__init__(**kwargs)  # Rig, KLT and budget settings.
-        self._models = LearnedModels.get(max_keypoints=max_keypoints)  # Shared networks.
+        self._models = LearnedModels.get(max_keypoints=max_keypoints, keypoint_threshold=keypoint_threshold)  # Shared networks.
+        self._keep_unrefined = keep_unrefined  # Fallback to the learned (pixel) position.
         self._min_conf = min_confidence  # Gate.
         self._gate = prediction_gate_px  # Temporal gate.
         self._current: _FrameFeatures | None = None  # Features of the latest frame.
@@ -304,6 +317,9 @@ class SuperPointLightGlueStereoFrontend(FastOrbKltFrontend):
         if self._subpixel and len(il):  # Depth needs sub-pixel disparity: refine the right point with KLT.
             refined, ok = self._klt(left, right, pts_l, pts_r, levels=0)  # Seeded at the LightGlue match.
             ok &= np.linalg.norm(refined - pts_r, axis=1) < 2.0  # Reject large jumps.
+            if self._keep_unrefined:  # Failed refinements keep the LightGlue position (the rig check below still applies).
+                refined = np.where(ok[:, None], refined, pts_r)
+                ok = np.ones(len(ok), dtype=bool)
             il, pts_l, pts_r, conf = il[ok], pts_l[ok], refined[ok], conf[ok]  # Refined pairs.
         rig = self._epipolar_ok(pts_l, pts_r)  # Rigid-rig constraint: same row, disparity in range.
         right_of = {int(i): (p, float(c)) for i, p, c in zip(il[rig], pts_r[rig], conf[rig], strict=True)}  # Stereo partners.
@@ -395,6 +411,11 @@ class SuperPointLightGlueStereoFrontend(FastOrbKltFrontend):
             seed_r = right_out[rows] + (refined_l - seed_l)  # Shift the stereo seed by the left refinement.
             refined_r, ok_r = self._klt(current[0], current[1], refined_l, seed_r, levels=0)  # Sub-pixel disparity.
             ok &= ok_r & (np.linalg.norm(refined_r - seed_r, axis=1) < 2.0) & self._epipolar_ok(refined_l, refined_r)  # Rig check again.
+            if self._keep_unrefined:  # Fall back to the learned positions where refinement failed, if they pass the rig check.
+                use_seed = ~ok & self._epipolar_ok(seed_l, right_out[rows])
+                refined_l = np.where(use_seed[:, None], seed_l, refined_l)
+                refined_r = np.where(use_seed[:, None], right_out[rows], refined_r)
+                ok |= use_seed
             left_out[rows], right_out[rows] = refined_l, refined_r  # Refined state.
             keep[rows[~ok]] = False  # Drop failed refinements (their keypoints stay free for detection).
         for row in np.flatnonzero(keep).tolist():  # Hand out survivors for the next frame's lookup.

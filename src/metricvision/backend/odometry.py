@@ -10,7 +10,7 @@ import numpy as np  # Array maths.
 from metricvision.backend.keyframe import KeyframeConfig, KeyframePolicy  # Keyframe selection.
 from metricvision.backend.pose import PnPConfig, PnPPoseEstimator, PoseEstimate  # Robust pose estimation.
 from metricvision.backend.stats import FrameStats  # Per-frame measurements.
-from metricvision.core.geometry import invert_pose, orthonormalize_pose  # Rigid inverse, SO(3) projection.
+from metricvision.core.geometry import invert_pose, orthonormalize_pose, scale_motion  # Rigid inverse, SO(3) projection, decay.
 from metricvision.core.stereo import triangulation_covariance  # Depth uncertainty for the LM weighting.
 from metricvision.core.types import (  # Shared types.
     BoolArray,
@@ -345,7 +345,9 @@ class StereoVisualOdometry:
         else:  # Tracking failure.
             pose = orthonormalize_pose(predicted_pose)  # Coast on the motion model. Re-orthonormalised so long coasts stay on SO(3).
             self._num_failures += 1  # Count the failure.
-        self._velocity = invert_pose(self._last_pose) @ pose  # Update the motion model (unchanged on failure).
+        self._velocity = invert_pose(self._last_pose) @ pose  # Update the motion model.
+        if not estimate.success:  # Lost: halve the coasting motion per failed frame, so a long loss holds still.
+            self._velocity = scale_motion(self._velocity, 0.5)
         self._last_pose = pose  # Remember for the next prediction.
 
         frames_since = frame.index - keyframe.frame_index  # Keyframe age.

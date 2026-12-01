@@ -16,6 +16,7 @@ import numpy as np
 
 from metricvision.core.geometry import invert_pose
 from metricvision.core.types import Trajectory
+from metricvision.evaluation.live_report import approach_colour
 
 
 def _series(trajectory: Trajectory, t0: float, anchor: bool) -> dict[str, list[float]]:
@@ -126,11 +127,13 @@ def write_report_html(
             }
     if "tracking_ok_pct" in metrics:
         cards.insert(0, ("Tracking OK", f"{metrics['tracking_ok_pct']:.0f} % of frames"))
-    vos = [{"n": f"Stereo VO {main_name}", "c": "--vo", "s": vo_s}] + [
-        {"n": f"Stereo VO {name}", "c": "--lv", "s": _series(trajectory, t0, anchor=True)} for name, trajectory in (extra or []) if len(trajectory)
-    ]
+    named = [(main_name, vo_s)] + [(name, _series(trajectory, t0, anchor=True)) for name, trajectory in (extra or []) if len(trajectory)]
+    vos = [{"n": f"Stereo VO {name}", "c": f"--ap{i}", "s": s} for i, (name, s) in enumerate(named)]
+    colour_vars = "".join(f"--ap{i}:{approach_colour(name)};" for i, (name, _) in enumerate(named))  # Same colours as rviz2.
     data = {"vo": vo_s, "vos": vos, "refs": ref_data, "diff": diff, "frames": frames}
-    legend = "".join(f'<span><i class="sw" style="background:var({r["c"]})"></i>{html.escape(str(r["n"]))}</span>' for r in [*vos, *ref_data])
+    legend = f"<style>:root{{{colour_vars}}}</style>" + "".join(
+        f'<span><i class="sw" style="background:var({r["c"]})"></i>{html.escape(str(r["n"]))}</span>' for r in [*vos, *ref_data]
+    )
     approaches = metrics.get("approaches") or {}
     approach_table = ""
     if len(approaches) > 1:
@@ -152,16 +155,26 @@ def write_report_html(
             f'<div class="panel wide" style="margin-bottom:14px"><h2>Approaches on the same frames vs {html.escape(str(metrics.get("reference", "reference")))}</h2>'
             f'<table class="cmp"><tr><th>Approach</th>{head}</tr>{body}</table></div>'
         )
-    video = (
-        '<div class="panel wide" style="margin-bottom:14px"><h2>Run video: what the VO saw (keypoints, stereo matches, map, numbers)</h2>'
-        '<video src="video.webm" controls muted playsinline style="width:100%;border-radius:8px;background:#000"></video></div>'
-        if (folder / "video.webm").is_file()
-        else ""
+    videos = [
+        ("video.webm", "Run video: what the VO saw (keypoints, stereo matches, map, numbers)"),
+        ("dashboard.webm", "Dashboard: people mask, depth heat map, VO view and paths, as shown live"),
+        ("depth.webm", "Stereo depth heat map (near = red, far = blue)"),
+        ("people_mask.webm", "People mask (red: no features detected or tracked there)"),
+    ]
+    video = "".join(
+        f'<div class="panel wide" style="margin-bottom:14px"><h2>{title}</h2>'
+        f'<video src="{name}" controls muted playsinline preload="metadata" style="width:100%;border-radius:8px;background:#000"></video></div>'
+        for name, title in videos
+        if (folder / name).is_file()
     )
     links = [
         ("summary.md", "summary.md"),
         ("run_info.yaml", "run_info.yaml"),
         ("video.webm", "video.webm"),
+        ("dashboard.webm", "dashboard.webm"),
+        ("depth.webm", "depth.webm"),
+        ("people_mask.webm", "people_mask.webm"),
+        ("plots/dashboard_final.png", "dashboard snapshot"),
         ("plots/trajectory_topdown.png", "plot: top-down"),
         ("plots/position_heading.png", "plot: position & heading"),
         ("plots/difference.png", "plot: difference"),

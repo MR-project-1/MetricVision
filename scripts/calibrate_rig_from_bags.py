@@ -213,6 +213,13 @@ def main() -> None:
     parser.add_argument("--body-frame", default="base_footprint", help="Child frame of /odom.")
     parser.add_argument("--step", type=int, default=2)
     parser.add_argument("--max-speed", type=float, default=0.005)
+    parser.add_argument(
+        "--mc-calib-max-dy",
+        type=float,
+        default=1.0,
+        help="MC-Calib has priority: its rotation is used when it aligns the rectified rows of the still frames to this "
+        "median |dy| (px); otherwise the rotation re-estimated from the images is used (the baseline length is always MC-Calib's).",
+    )
     args = parser.parse_args()
 
     mc = read_mc_calib(args.mc_calib)  # T_cam1_cam2 (verified against the images: its inverse maps cam1 -> cam2).
@@ -273,13 +280,27 @@ def main() -> None:
 
     new, old = calib(right_from_left), calib(mc_right_from_left)
     print("\nvertical disparity after rectification on still frames, median |dy| (px):")
+    dy_mc, dy_new = [], []
     for name, (a, b) in per_bag.items():
         dn = vertical_disparity(StereoRectifier(new), new, a, b)
         do = vertical_disparity(StereoRectifier(old), old, a, b)
+        dy_mc.append(np.abs(do))
+        dy_new.append(np.abs(dn))
         print(
             f"  {name:14s} MC-Calib {np.median(np.abs(do)):6.2f}   re-estimated {np.median(np.abs(dn)):5.2f}"
             f"   (re-est. p90 {np.percentile(np.abs(dn), 90):.2f})"
         )
+    mc_dy, new_dy = float(np.median(np.concatenate(dy_mc))), float(np.median(np.concatenate(dy_new)))
+    if mc_dy <= args.mc_calib_max_dy:  # MC-Calib has priority whenever it fits the images.
+        new = old
+        source = f"MC-Calib (rows aligned to {mc_dy:.2f} px on the still frames)"
+        print(f"\nusing the MC-Calib rotation: rows aligned to {mc_dy:.2f} px (<= {args.mc_calib_max_dy} px)")
+    else:
+        source = (
+            f"re-estimated from the images: the MC-Calib rotation leaves the rows {mc_dy:.1f} px apart "
+            f"(limit {args.mc_calib_max_dy} px; re-estimated {new_dy:.2f} px), {np.degrees(np.linalg.norm(delta)):.1f} deg from MC-Calib"
+        )
+        print(f"\nWARNING: MC-Calib rotation does not fit the images ({mc_dy:.1f} px > {args.mc_calib_max_dy} px): using the re-estimated one")
     rect = StereoRectifier(new)
     print(f"rectified camera: fx={rect.camera.fx:.1f} cx={rect.camera.cx:.1f} cy={rect.camera.cy:.1f} baseline={rect.camera.baseline:.4f} m")
 
@@ -287,8 +308,8 @@ def main() -> None:
     header = (
         "# Wheelchair stereo rig, RealSense colour 640x480 (camera_info factory intrinsics).\n"
         "# left = /cam1 (images prove cam1 is LEFT in the optical frame), right = /cam2.\n"
-        f"# right_from_left: rotation + baseline direction re-estimated from still frames of {', '.join(per_bag)}\n"
-        f"#   (Sampson RMS {rms_px:.2f} px); |baseline| = {baseline:.4f} m from MC-Calib.\n"
+        f"# right_from_left: |baseline| = {baseline:.4f} m from MC-Calib (priority). Rotation: {source}\n"
+        f"#   (still frames of {', '.join(per_bag)}; image fit Sampson RMS {rms_px:.2f} px).\n"
         f"# body_from_left: {args.body_frame} <- base_link <- {args.left_mount} (tf_static) <- RealSense optical convention.\n"
         "# Written by scripts/calibrate_rig_from_bags.py\n"
     )

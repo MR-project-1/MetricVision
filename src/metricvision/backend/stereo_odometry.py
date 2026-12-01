@@ -30,7 +30,7 @@ from metricvision.backend.odometry import OdometryConfig, TrackingResult  # Shar
 from metricvision.backend.pose import PnPPoseEstimator  # PnP + RANSAC (+ LM).
 from metricvision.backend.stats import FrameStats  # Per-frame measurements.
 from metricvision.backend.window_ba import WindowBAConfig  # BA settings.
-from metricvision.core.geometry import invert_pose, orthonormalize_pose  # Rigid inverse, SO(3) projection.
+from metricvision.core.geometry import invert_pose, orthonormalize_pose, scale_motion  # Rigid inverse, SO(3) projection, decay.
 from metricvision.core.stereo import triangulate_rectified, triangulation_covariance  # Sparse triangulation.
 from metricvision.core.types import (  # Shared types.
     BoolArray,
@@ -411,7 +411,9 @@ class SparseStereoOdometry:
             if refined is not None:  # Output the BA pose for this keyframe.
                 pose = refined  # Refined T_world,cam.
         self._velocity = invert_pose(previous_pose) @ pose  # Update the motion model.
-        self._last_pose = pose  # Remember.
+        if not estimate.success:  # Lost: let the coasting motion decay (halved per failed frame), so a long loss holds
+            self._velocity = scale_motion(self._velocity, 0.5)  # still instead of running away, and the prediction-seeded
+        self._last_pose = pose  # tracking (KLT seeds, learned prediction gate) can lock on again.
         self._previous = (frame.left, frame.right)  # Advance.
         total_ms = _elapsed_ms(start)  # Stop before measurement-only work.
 

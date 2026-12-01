@@ -19,7 +19,7 @@ from __future__ import annotations  # Postponed evaluation of type hints.
 
 from abc import ABC, abstractmethod  # Abstract base class machinery.
 from dataclasses import dataclass  # Track container.
-from typing import ClassVar  # Class-level constants.
+from typing import Any, ClassVar  # Loose kwargs; class-level constants.
 
 import cv2  # FAST, ORB, brute-force matching and pyramidal KLT.
 import numpy as np  # Array maths.
@@ -156,6 +156,10 @@ class StereoFrontend(ABC):
 STEREO_FRONTENDS: Registry[StereoFrontend] = Registry("stereo front end")  # Global registry.
 
 
+# Options only the learned front end (frontend/learned.py) uses; the classical one accepts and ignores them.
+LEARNED_ONLY_OPTIONS = {"max_keypoints", "min_confidence", "prediction_gate_px", "keypoint_threshold", "keep_unrefined"}
+
+
 @STEREO_FRONTENDS.register("fast_orb_klt")
 class FastOrbKltFrontend(StereoFrontend):
     """FAST + ORB stereo matching with KLT temporal tracking and a circular left/right check."""
@@ -179,6 +183,7 @@ class FastOrbKltFrontend(StereoFrontend):
         klt_window: int = 21,
         klt_levels: int = 4,
         circular_tolerance_px: float = 1.0,
+        **learned_options: Any,
     ) -> None:
         """Configure detection, stereo matching and tracking.
 
@@ -198,7 +203,12 @@ class FastOrbKltFrontend(StereoFrontend):
             klt_window: KLT window size (pixels).
             klt_levels: KLT pyramid levels for temporal tracking.
             circular_tolerance_px: Maximum closing error of the circular L/R check.
+            **learned_options: Settings of the learned front end (``LEARNED_ONLY_OPTIONS``), ignored here, so one
+                ``stereo_frontend`` block in a config serves both front ends. Any other unknown name is an error.
         """
+        unknown = set(learned_options) - LEARNED_ONLY_OPTIONS
+        if unknown:
+            raise TypeError(f"fast_orb_klt got unknown options {sorted(unknown)}")
         self._max_features = max_features  # Track budget.
         self._fast = cv2.FastFeatureDetector.create(threshold=fast_threshold, nonmaxSuppression=True)  # Corner detector.
         self._orb = cv2.ORB.create(nfeatures=max_features * 4, edgeThreshold=19, patchSize=31)  # Descriptor extractor.
