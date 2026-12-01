@@ -278,6 +278,36 @@ Findings:
 - **Record leaner** (colour, camera_info, odometry, IMU, tf only; depth off) to keep all images; see the README of the
   live part (`record:=true`) or record those topics by hand.
 
+### Re-recorded bags (2026-11-30): demo with people around the chair
+
+The lean re-recording kept every image: `run_static_loop`, `run_static_loop2`, `run_human_loop` and
+`run_human_long_loop` (150–217 s each, `/cam1`, `/cam2`, DLIO `/Odometry`, wheel `/odom`). On `run_human_long_loop`
+(a 28 m loop, a person in view in 37 % of the frames):
+
+![Dynamic filtering on the wheelchair and every path against the lidar](assets/readme/wheelchair_demo.jpg)
+
+*Left: four frames with people walking past (sparse pipeline, people mask + dynamic gate). Red tint: people mask;
+green: tracks kept; red ×: tracks dropped because a person walked onto them; yellow ○: dropped by the gate (none
+here). No feature is ever started inside the mask, so only 1–9 tracks per frame need dropping. Right: the four study
+variants and the wheel odometry, SE(3)-aligned to the lidar.*
+
+| run_human_long_loop | ATE vs lidar |
+|---|---|
+| classical | **0.46 m** |
+| classical_dynamic | 0.65 m |
+| learned | 0.79 m |
+| learned_dynamic | 0.58 m |
+
+Single runs on one bag: dynamic filtering helps the learned front end here and not the classical one. The results of
+all four re-recorded bags are in `results/rosbags_all/report.html` after the study.
+
+```bash
+ln -sfn "/path/to/ros_bags/new" rosbags_all                    # the bags (rosbags_all/ is git-ignored)
+JOBS=1 scripts/run_bag_study.sh                                 # four variants per bag, against the lidar
+uv run python scripts/make_wheelchair_demo.py --bag rosbags_all/run_human_long_loop \
+  --out docs/final/figures/wheelchair_demo.pdf assets/readme/wheelchair_demo.jpg   # this figure (SegFormer on the CPU)
+```
+
 ### Wheelchair data notes
 
 - cam1 is the **left** camera (the TF labels are swapped); the cameras are not hardware-synced (~23 ms offset,
