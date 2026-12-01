@@ -245,7 +245,8 @@ def draw(args: argparse.Namespace, panels: list[dict[str, Any]], results: Path, 
     if len(shares) == len(ref_xyz):  # Same frames: mark where a person is in view.
         seen = shares > 0.02  # Person in view.
         label = f"person in view ({people['share_pct']:.0f}% of frames)"  # Legend entry.
-        ax.scatter(ref_xyz[seen, 0], ref_xyz[seen, 1], s=14, c="#ff2a2a", alpha=0.08, linewidths=0, zorder=1, label=label)
+        ax.scatter(ref_xyz[seen, 0], ref_xyz[seen, 1], s=14, c="#ff2a2a", alpha=0.08, linewidths=0, zorder=1)  # Faint: dense dots add up.
+        ax.scatter([], [], s=30, c="#ff2a2a", alpha=0.45, linewidths=0, label=label)  # Legend proxy (one faint dot would be invisible).
     ax.plot(ref_xyz[:, 0], ref_xyz[:, 1], color="black", lw=1.1, ls=(0, (4, 2)), zorder=3, label="lidar odometry (reference)")  # Reference.
     wheel = read_aligned(results / "wheel_odom.tum", ref)  # Wheel odometry.
     if wheel is not None:
