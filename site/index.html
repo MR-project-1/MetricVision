@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MetricVision: Rigid-Rig Stereo VO</title>
+  <meta name="description" content="MetricVision: a from-scratch rigid-rig stereo visual odometry with gated monocular depth priors and dynamic-object handling, benchmarked on KITTI and EuRoC and running live on a wheelchair robot.">
+  <meta property="og:title" content="MetricVision: Rigid-Rig Stereo Visual Odometry">
+  <meta property="og:description" content="Rigid-rig stereo VO with gated depth priors and dynamic-object handling, from benchmarks to a wheelchair robot.">
+  <meta property="og:image" content="img/wheelchair_demo.jpg">
+  <meta name="theme-color" content="#0b1020">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='11' cy='16' r='7' fill='none' stroke='%2322d3ee' stroke-width='3'/%3E%3Ccircle cx='21' cy='16' r='7' fill='none' stroke='%23f43f5e' stroke-width='3'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+  <script>
+    // Apply a saved theme before first paint (no flash); storage can be blocked, so it is optional.
+    try { const t = localStorage.getItem("mv-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="main.js"></script>
+</head>
+<body>
+
+<header class="hero" id="top">
+  <nav class="nav">
+    <a class="brand" href="#top" aria-label="MetricVision home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="11" cy="16" r="7"/><circle cx="21" cy="16" r="7"/></svg>
+      <span>MetricVision</span>
+    </a>
+    <div class="nav-links">
+      <a href="#overview">Overview</a>
+      <a href="#method">Method</a>
+      <a href="#novelty">Novelty</a>
+      <a href="#results">Results</a>
+      <a href="#wheelchair">Wheelchair</a>
+      <a href="#reproduce">Reproduce</a>
+    </div>
+    <button class="theme-toggle" type="button" aria-label="Switch between light and dark theme" title="Light / dark">
+      <svg class="i-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg>
+      <svg class="i-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>
+    </button>
+  </nav>
+
+  <div class="hero-inner">
+    <div class="hero-text">
+      <p class="eyebrow">Stereo visual odometry · KITTI · EuRoC · a real wheelchair</p>
+      <h1 class="anaglyph">MetricVision</h1>
+      <p class="tagline">Rigid-rig stereo visual odometry with <em>gated monocular depth priors</em> and <em>dynamic-object handling</em>, from benchmarks to a wheelchair robot.</p>
+      <p class="authors">Soumo Roy · Mohammed Azif · Tashmoy Ghosh</p>
+      <div class="buttons">
+        <a class="btn btn-primary" href="https://github.com/MR-project-1/MetricVision">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5a11.5 11.5 0 0 0-3.6 22.4c.6.1.8-.3.8-.6v-2c-3.2.7-3.9-1.5-3.9-1.5-.5-1.3-1.3-1.7-1.3-1.7-1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.7-1.6-2.6-.3-5.3-1.3-5.3-5.7 0-1.3.5-2.3 1.2-3.1-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.4 11.4 0 0 1 6 0c2.3-1.5 3.3-1.2 3.3-1.2.6 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.1 0 4.4-2.7 5.4-5.3 5.7.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A11.5 11.5 0 0 0 12 .5z"/></svg>
+          Code
+        </a>
+        <a class="btn" href="#results">Results</a>
+        <a class="btn" href="#cite">BibTeX</a>
+        <!-- Report: copy the final PDF to site/report.pdf after submission, then uncomment:
+        <a class="btn" href="report.pdf">Report (PDF)</a> -->
+      </div>
+    </div>
+    <figure class="hero-figure">
+      <div class="stereo-pair">
+        <img src="img/wheelchair.jpg" alt="The wheelchair robot with two RealSense cameras mounted on a mast" class="zoomable">
+        <img src="img/wheelchair_vo_debug.jpg" alt="Live VO debug view on a wheelchair recording: tracked features coloured by depth, stereo partners, the path against wheel odometry" class="zoomable">
+      </div>
+      <figcaption>The wheelchair rig and the live VO view: features coloured by depth, stereo partners on the same rectified row, the path against wheel odometry.</figcaption>
+    </figure>
+  </div>
+</header>
+
+<main>
+
+<section id="overview" class="section">
+  <div class="wrap">
+    <h2><span class="num">01</span> Overview</h2>
+    <p class="lead">A stereo rig measures metric depth in every frame, yet most VO pipelines use the second camera only to triangulate. MetricVision treats the two cameras as <strong>one rigid body</strong>: one pose per frame explains both images through a 3-D residual \((u_L, v_L, u_R)\), weighted by each point's triangulation covariance and optimised with our own analytic-Jacobian Levenberg–Marquardt.</p>
+    <p>On top of that core we fuse every track's 3-D point over time, refine keyframes in a sliding-window bundle adjustment and close loops with place recognition. Two modules are new: <strong>gated monocular metric depth priors</strong> inside a stereo BA, and a <strong>class-agnostic geometric gate</strong> for moving and occluded points, combined with a semantic people/vehicle mask. A controlled benchmark compares five front ends inside one fixed back end, and the whole system runs live on our wheelchair as a ROS&nbsp;2 node.</p>
+
+    <div class="stats">
+      <div class="stat"><span class="stat-value">29.7<small> m</small> → 6.3<small> m</small></span><span class="stat-label">KITTI 00 ATE from back-end components alone (no loop closure)</span></div>
+      <div class="stat"><span class="stat-value">1.8<small> m</small></span><span class="stat-label">ATE over 3.7 km with loop closure</span></div>
+      <div class="stat"><span class="stat-value">1.18<small> %</small></span><span class="stat-label">KITTI devkit drift without loop closure</span></div>
+      <div class="stat"><span class="stat-value">23–25<small> fps</small></span><span class="stat-label">live on the wheelchair (640×480, 15 fps cameras)</span></div>
+    </div>
+  </div>
+</section>
+
+<section id="method" class="section alt">
+  <div class="wrap">
+    <h2><span class="num">02</span> Method</h2>
+    <figure class="wide">
+      <img src="img/pipeline_diagram.png" alt="System overview: stereo front end, rigid-rig tracking, keyframe mapping, and the two new modules" class="zoomable">
+      <figcaption>Every frame: the stereo front end tracks features and the rigid-rig LM estimates the pose; landmarks are fused by inverse covariance. Every third frame is a keyframe for the sliding-window BA, whose refined landmarks re-anchor tracking. Orange: the two new modules.</figcaption>
+    </figure>
+
+    <div class="cards three">
+      <article class="card">
+        <h3>Rigid-rig pose</h3>
+        <p>One unknown pose per frame; the right camera is the left one shifted by the baseline \(\mathbf b\). Each landmark gives three residual rows:</p>
+        <div class="math">$$\mathbf r_j=\begin{bmatrix}\pi(\mathbf T\mathbf P_j)-\mathbf u^L_j\\ \pi_u(\mathbf T\mathbf P_j-\mathbf b)-u^R_j\end{bmatrix}$$</div>
+        <p class="small">\(v_R\) is left out: in a rectified rig it carries no depth, only rectification error. Residuals are whitened by \(\mathbf J\Sigma_j\mathbf J^\top+\sigma^2\mathbf I\), so far points weigh less without a cut-off. Jacobians are checked against finite differences.</p>
+      </article>
+      <article class="card">
+        <h3>Landmark fusion</h3>
+        <p>Re-triangulating every frame copies each pose error into the next frame's points: a −0.0073°/frame yaw bias, −33° over KITTI 00. Instead each track keeps one landmark, fused in information form:</p>
+        <div class="math">$$\begin{gathered}\Sigma\leftarrow(\Sigma^{-1}+\Sigma'^{-1})^{-1}\\ \mathbf P\leftarrow\Sigma\,(\Sigma^{-1}\mathbf P+\Sigma'^{-1}\mathbf P')\end{gathered}$$</div>
+        <p class="small">The largest single gain in the project: KITTI 00 ATE 23.7 m → 10.4 m.</p>
+      </article>
+      <article class="card">
+        <h3>Window BA and loops</h3>
+        <p>A 5-keyframe sliding window jointly refines poses and landmarks with the same rig residual and a Schur-complement LM (oldest keyframe fixed, trust region 0.5 m / 2°). The output stays causal.</p>
+        <p class="small">ATE −39 % (NumPy) or −46 % (GTSAM). Loop closure with DINOv2 or thumbnail place recognition and a GTSAM pose graph brings KITTI 00 to 1.8 m.</p>
+      </article>
+    </div>
+  </div>
+</section>
+
+<section id="novelty" class="section">
+  <div class="wrap">
+    <h2><span class="num">03</span> What is new</h2>
+    <p class="lead">Both modules are fully implemented, tested and evaluated. On a wide-baseline rig neither beats windowed BA alone, and the figures show exactly why: an honest, explained result.</p>
+
+    <div class="novelty">
+      <article class="card novel">
+        <span class="badge">New</span>
+        <h3>Gated monocular depth priors</h3>
+        <p>RoMeO gates monocular depth priors in a <em>monocular</em> VO, where they supply scale. In stereo the baseline owns the scale, so we ask a different question: where can a network still add depth a stereo rig lacks? Depth Anything V2 (218 MiB VRAM, 28 ms) feeds BA depth factors through five gates:</p>
+        <ol class="gates">
+          <li><strong>Scale alignment</strong> to precise stereo (σ<sub>Z</sub>/Z &lt; 3 %) per keyframe</li>
+          <li><strong>Consistency</strong> within 3σ, tolerance taken from stereo</li>
+          <li><strong>Weak stereo only</strong> (σ<sub>Z</sub>/Z &gt; 5 %)</li>
+          <li><strong>One prior per landmark</strong> per window: network errors are correlated</li>
+          <li><strong>Trust region</strong>: reject updates moving the newest keyframe &gt; 0.5 m / 2°</li>
+        </ol>
+        <figure>
+          <img src="img/gating_kitti.jpg" alt="Depth-prior gate on KITTI 00 frame 300: grey precise stereo, green accepted priors; network depth vs stereo per landmark" class="zoomable">
+          <figcaption>Grey: precise stereo, no prior needed. Green: weak-stereo landmarks whose prior passed. Right: aligned network depth agrees with stereo up to ~40 m, then saturates.</figcaption>
+        </figure>
+        <p class="finding"><strong>Finding.</strong> Gating is essential (ungated 15.9 m → gated 7.5 m ATE), but BA alone is better (6.3 m): the priors that pass are the far points where the network saturates.</p>
+      </article>
+
+      <article class="card novel">
+        <span class="badge">New</span>
+        <h3>Dynamic and occluded points</h3>
+        <p>Every fused landmark carries a covariance, so each new stereo point can be tested against it before fusion. A point on a moving object, or a track that slid onto another surface at an occlusion boundary, fails:</p>
+        <div class="math">$$d_j^2=\Delta_j^\top(\Sigma_j+\Sigma'_j)^{-1}\Delta_j<\chi^2_{3,0.999}=16.27$$</div>
+        <p class="small">Class-agnostic, no network, one 3×3 inverse per track; the tolerance adapts to depth. A SegFormer-B0 mask (people indoors; people and vehicles outdoors) keeps features off movers.</p>
+        <figure>
+          <img src="img/dynamic_examples.jpg" alt="KITTI 07 frames with the semantic mask and the geometric gate" class="zoomable">
+          <figcaption>KITTI 07. Magenta: SegFormer mask. Green: kept; red ×: dropped by the mask; yellow ○: dropped by the gate. The mask also covers parked cars and hedges.</figcaption>
+        </figure>
+        <p class="finding"><strong>Finding.</strong> Masking parked cars hurts (dense ORB 8.97 → 22.16 m); in the sparse pipeline the gate and mask change ATE by at most 0.43 m. The gate is the safer default.</p>
+      </article>
+    </div>
+  </div>
+</section>
+
+<section id="results" class="section alt">
+  <div class="wrap">
+    <h2><span class="num">04</span> Results</h2>
+
+    <h3 class="sub">The back end does the work: KITTI 00 ablation</h3>
+    <div class="ladder" role="img" aria-label="KITTI 00 ATE for each back-end configuration, from 29.73 m down to 1.79 m">
+      <p class="ladder-group">Mid-report code</p>
+      <div class="rung" style="--v:29.73"><span class="lbl">Frame-to-frame, PnP only</span><span class="bar"><i></i></span><span class="val">29.73 m · 2.65 %</span></div>
+      <div class="rung" style="--v:23.70"><span class="lbl">+ rig LM</span><span class="bar"><i></i></span><span class="val">23.70 m · 2.30 %</span></div>
+      <div class="rung key" style="--v:11.20"><span class="lbl">Birth-anchored landmarks</span><span class="bar"><i></i></span><span class="val">11.20 m · 1.45 %</span></div>
+      <div class="rung" style="--v:11.50"><span class="lbl">Fused landmarks, OpenCV LM</span><span class="bar"><i></i></span><span class="val">11.50 m · 1.44 %</span></div>
+      <div class="rung" style="--v:10.38"><span class="lbl">Fused landmarks, rig LM</span><span class="bar"><i></i></span><span class="val">10.38 m · 1.39 %</span></div>
+      <div class="rung" style="--v:6.33"><span class="lbl">+ window BA (5 KF)</span><span class="bar"><i></i></span><span class="val">6.33 m · 1.18 %</span></div>
+      <p class="ladder-group">Final-phase code</p>
+      <div class="rung" style="--v:10.30"><span class="lbl">VO only</span><span class="bar"><i></i></span><span class="val">10.30 m · 1.38 %</span></div>
+      <div class="rung" style="--v:5.55"><span class="lbl">+ GTSAM window BA</span><span class="bar"><i></i></span><span class="val">5.55 m · 1.16 %</span></div>
+      <div class="rung best" style="--v:1.79"><span class="lbl">+ loop closure</span><span class="bar"><i></i></span><span class="val">1.79 m · 0.86 %</span></div>
+    </div>
+    <p class="note">ATE after SE(3) alignment · KITTI devkit drift t<sub>rel</sub> over 100–800 m segments. Anchoring landmarks is the largest single cut.</p>
+
+    <figure class="wide narrow">
+      <img src="img/kitti_00_ablation_devkit.png" alt="KITTI devkit drift per segment length for the ablation" class="zoomable">
+      <figcaption>Drift per segment length, translation (left) and rotation (right): window BA is lowest at every length from 200 m.</figcaption>
+    </figure>
+
+    <div class="grid two">
+      <figure>
+        <img src="img/kitti_00_trajectories.png" alt="KITTI 00 trajectories of the final-phase runs" class="zoomable">
+        <figcaption>KITTI 00 (3.7 km), SE(3)-aligned: VO alone drifts on the left loop; BA plus loop closure stays on the ground truth.</figcaption>
+      </figure>
+      <article class="card">
+        <h3>Loop closure</h3>
+        <p>Keyframes get a global descriptor, either a downsampled thumbnail or DINOv2 features. Revisit candidates are verified with the stereo front end and PnP, and accepted loops become relative-pose constraints in a GTSAM pose graph.</p>
+        <p>On KITTI 00, thumbnails find 32 loops (ATE 1.79 m) and DINOv2 37 (1.86 m). The hybrid SuperPoint + LightGlue front end with BA and DINOv2 loops reaches the lowest ATE overall, <strong>1.73 m</strong> over 3.7 km.</p>
+        <p class="small">Loop closure is off in every front-end comparison, so drift stays visible.</p>
+      </article>
+    </div>
+
+    <h3 class="sub">Five front ends, one fixed back end</h3>
+    <p>Same resolution, keypoint budget, ratio test, every PnP and keyframe threshold, and no loop closure: only the matcher changes.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Front end (KITTI 00)</th><th>t<sub>rel</sub></th><th>ATE</th><th>RPE</th><th>PnP inliers</th><th>ms / frame</th><th>EuRoC ATE</th></tr></thead>
+        <tbody>
+          <tr><td>ORB</td><td>1.73 %</td><td>8.97 m</td><td>4.9 cm</td><td>252</td><td>49</td><td>13.7 cm</td></tr>
+          <tr><td>SIFT</td><td>1.41 %</td><td>10.36 m</td><td>2.9 cm</td><td>325</td><td>83</td><td>4.9 cm</td></tr>
+          <tr><td>SuperPoint + LightGlue</td><td>1.80 %</td><td>16.54 m</td><td>3.2 cm</td><td>493</td><td>233</td><td>7.1 cm</td></tr>
+          <tr><td>ALIKED + LightGlue</td><td>1.62 %</td><td>13.14 m</td><td>2.9 cm</td><td>502</td><td>204</td><td>10.9 cm</td></tr>
+          <tr><td>MASt3R</td><td>2.22 %</td><td>24.63 m</td><td>3.3 cm</td><td>367</td><td>249</td><td>13.5 cm</td></tr>
+          <tr class="ours"><td>Sparse + window BA (ours)</td><td>1.18 %</td><td>6.33 m</td><td>3.5 cm</td><td>526</td><td>137</td><td>5.1 cm</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">Learned front ends double the inliers and lower per-frame error, but not drift: with depth and pose estimation fixed, matching quality is not the bottleneck.</p>
+
+    <figure class="wide">
+      <img src="img/robustness.png" alt="Robustness of the classical and hybrid learned front ends under darkness, blur, noise and fast motion" class="zoomable">
+      <figcaption>Where learned features pay off: in the dark, under blur and in fast motion the hybrid SuperPoint + LightGlue front end never loses track; the classical one fails on 2–5 % of frames.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section id="wheelchair" class="section">
+  <div class="wrap">
+    <h2><span class="num">05</span> On the wheelchair</h2>
+    <p class="lead">Two RealSense colour cameras on a mast, about 0.4 m apart, not hardware-synchronised. The classical pipeline runs live at 23–25 fps as a ROS&nbsp;2 node, above the 15 fps camera rate.</p>
+
+    <figure class="wide">
+      <img src="img/wheelchair_demo.jpg" alt="Wheelchair demo: four frames with people walking past and the paths of four variants against the lidar odometry" class="zoomable">
+      <figcaption><strong>run_human_long_loop</strong>, a 28 m loop with a person in view in 37 % of frames. Left: people are masked (red) and never tracked; red × are tracks a person walked onto. Right: four variants and wheel odometry, aligned to DLIO lidar-inertial odometry.</figcaption>
+    </figure>
+
+    <div class="grid two">
+      <div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>run_human_long_loop</th><th>ATE vs lidar</th></tr></thead>
+            <tbody>
+              <tr class="ours"><td>classical</td><td>0.46 m</td></tr>
+              <tr><td>classical + dynamic</td><td>0.65 m</td></tr>
+              <tr><td>learned</td><td>0.79 m</td></tr>
+              <tr><td>learned + dynamic</td><td>0.58 m</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note">Single runs on one bag: dynamic filtering helps the learned front end here, not the classical one.</p>
+      </div>
+      <div class="cards">
+        <article class="card">
+          <h3>Online self-calibration</h3>
+          <p>The camera mount moves between sessions, leaving rectified rows 20–50 px apart, and then nothing tracks. The node re-estimates the stereo rotation from live SIFT matches (essential matrix, Sampson refinement), keeping MC-Calib's metric baseline: a 22 px misalignment drops to 0.25 px in 0.4 s.</p>
+        </article>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="findings" class="section alt">
+  <div class="wrap">
+    <h2><span class="num">06</span> Takeaways</h2>
+    <ul class="takeaways">
+      <li><strong>The back end matters most.</strong> Landmark fusion, the rig LM and windowed BA take KITTI 00 drift from 2.65 % to 1.18 %; the rig LM beats OpenCV's refinement in every KITTI pairing.</li>
+      <li><strong>Learned features buy robustness, not accuracy.</strong> More and better matches do not lower drift on clean images, but they keep tracking in the dark, under blur and in fast motion.</li>
+      <li><strong>Depth priors need gates, and a wide-baseline rig barely needs priors.</strong> They should pay off with a short baseline or distant, low-texture scenes.</li>
+      <li><strong>Test motion, not class.</strong> "Vehicle = moving" is false on KITTI; the geometric gate drops few, isolated tracks and never a parked car.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="reproduce" class="section">
+  <div class="wrap">
+    <h2><span class="num">07</span> Reproduce</h2>
+    <p>Everything runs with <code>uv</code> on Python 3.10. The 45 tests need no datasets or GPU.</p>
+    <div class="code">
+      <button class="copy" type="button" aria-label="Copy commands">Copy</button>
+<pre><code>git clone https://github.com/MR-project-1/MetricVision.git &amp;&amp; cd MetricVision
+uv sync --all-groups --extra learned          # learned extra: SuperPoint/LightGlue, SegFormer, Depth Anything
+uv run pytest                                 # 45 tests, synthetic data
+
+# KITTI 00, sparse pipeline with the 5-keyframe window BA
+uv run metricvision run configs/kitti.yaml --dataset-root ~/datasets/kitti \
+  --pipeline sparse --window 5 --run-name sparse_fused_lm_ba5
+
+# the two new modules
+uv run metricvision run configs/kitti.yaml --dataset-root ~/datasets/kitti \
+  --pipeline sparse --window 5 --depth-prior --run-name sparse_ba5_prior
+uv run metricvision run configs/kitti.yaml --dataset-root ~/datasets/kitti --sequence 07 \
+  --pipeline sparse --window 5 --dynamic-gate --dynamic-mask --run-name sparse_ba5_gate_mask
+
+# wheelchair bags: four variants per bag against the lidar
+JOBS=1 scripts/run_bag_study.sh</code></pre>
+    </div>
+  </div>
+</section>
+
+<section id="cite" class="section alt">
+  <div class="wrap">
+    <h2><span class="num">08</span> Cite</h2>
+    <div class="code">
+      <button class="copy" type="button" aria-label="Copy BibTeX">Copy</button>
+<pre><code>@misc{metricvision2026,
+  title        = {MetricVision: Rigid-Rig Stereo Visual Odometry with Gated Depth Priors
+                  and Dynamic-Object Handling on a Wheelchair Robot},
+  author       = {Roy, Soumo and Azif, Mohammed and Ghosh, Tashmoy},
+  year         = {2026},
+  howpublished = {\url{https://github.com/MR-project-1/MetricVision}}
+}</code></pre>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="footer">
+  <div class="wrap">
+    <p>MetricVision · 2026 · <a href="https://github.com/MR-project-1/MetricVision">Source on GitHub</a></p>
+    <p class="small">Static page: plain HTML, CSS and a little JavaScript; equations by KaTeX.</p>
+  </div>
+</footer>
+
+<dialog class="lightbox" aria-label="Enlarged figure">
+  <button class="lightbox-close" type="button" aria-label="Close">×</button>
+  <img alt="">
+</dialog>
+
+</body>
+</html>
