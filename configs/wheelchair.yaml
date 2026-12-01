@@ -31,6 +31,9 @@ stereo_frontend:  # Used when pipeline is sparse: FAST + ORB stereo matching, KL
     circular_tolerance_px: 1.0  # Closing error allowed in the circular check.
     epipolar_tolerance_px: 2.0  # Row difference allowed between left and right (unsynchronised rig).
     max_disparity: 256.0  # fx*B is about 222 px*m: depths down to ~0.9 m.
+    # Learned front end only (the classical one ignores these): run_static_1 failures 109 -> 49, tracked points 54 -> 101.
+    keypoint_threshold: 0.001  # SuperPoint finds only 150-550 points per image at its default 0.005 indoors.
+    keep_unrefined: true  # Keep a LightGlue match when KLT sub-pixel refinement fails (it fails for ~45 %).
 
 prior_depth:  # Monocular metric depth network: windowed-BA priors (--depth-prior) and mono VO (--pipeline dense --depth depth_anything_v2).
   name: depth_anything_v2  # Depth Anything V2 metric head; needs `uv sync --extra learned`.
@@ -47,6 +50,14 @@ depth:
     block_size: 5  # Matching window.
     min_depth: 1.2  # Matches the disparity range above.
     max_depth: 20.0  # Indoor corridors and labs.
+
+dynamic_masker:  # People masking (--dynamic-mask; live: dynamic_mask:=true).
+  name: segformer_cityscapes  # SegFormer-B0 trained on Cityscapes street scenes (needs `uv sync --extra learned`).
+  params:
+    model: nvidia/segformer-b0-finetuned-cityscapes-1024-1024  # ~4M parameters, ~170 MiB VRAM in fp16.
+    input_height: 384  # Network input height (rounded to /32).
+    classes: [person]  # Indoors only people: the street model calls chair/table legs and floor clutter vehicles.
+    min_area_px: 600  # Drop speckles (50-300 px "person" blobs on chair casters); a person 10 m away is ~2000 px.
 
 odometry:
   essential_threshold_px: 1.0  # Inlier threshold for the front-end quality metric.

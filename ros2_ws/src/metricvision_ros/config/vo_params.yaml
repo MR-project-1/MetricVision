@@ -6,7 +6,10 @@ metricvision_vo:
     config: configs/wheelchair.yaml          # Pipeline + rectification settings (same file as the offline runs).
     calibration: configs/wheelchair/rig_640x480_live.yaml  # Rig as mounted now (bags: rig_640x480.yaml); stereo rotation self-calibrated on start.
     pipeline: sparse                         # sparse | dense
-    window: -1                               # Sparse windowed BA size; -1 = from config, 0 = off, 5 = on.
+    window: 5                                # Sparse window BA keyframes; 0 = off, -1 = from the config.
+    dynamic_mask: true                       # Mask people (SegFormer, GPU): no features on them (launch: dynamic_mask:=false).
+    dynamic_gate: false                      # Drop tracks whose stereo depth disagrees with their landmark (moving/occluded).
+    depth_prior: false                       # Depth Anything V2 priors in the window BA (no effect indoors: stereo is precise).
     approaches: classical,learned            # Run on the same frames; the first drives /vo/*, others /vo_<name>/*.
 
     # Inputs. cam1 is the LEFT camera on the wheelchair (the TF labels are swapped).

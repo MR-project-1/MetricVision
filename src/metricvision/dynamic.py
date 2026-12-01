@@ -55,6 +55,8 @@ class SegFormerDynamicMasker(DynamicMasker):
         dilate_px: int = 8,
         device: str = "cuda",
         half: bool = True,
+        classes: list[str] | tuple[str, ...] = DYNAMIC_CLASSES,
+        min_area_px: int = 0,
     ) -> None:
         """Load the network.
 
@@ -64,6 +66,10 @@ class SegFormerDynamicMasker(DynamicMasker):
             dilate_px: Grow the mask by this many pixels to cover object boundaries.
             device: Torch device.
             half: Run in fp16 (CUDA only).
+            classes: Cityscapes classes to mask. Indoors use only ``person``/``rider``: the street-scene model labels
+                chair and table legs or floor clutter as vehicles, which masks the best static features.
+            min_area_px: Drop masked blobs smaller than this (before dilation): the network leaves speckles of a few
+                hundred pixels on chair casters indoors, while a person even 10 m away covers thousands.
 
         Raises:
             ValueError: If the checkpoint has none of the dynamic classes.
@@ -76,10 +82,12 @@ class SegFormerDynamicMasker(DynamicMasker):
         self._dtype = torch.float16 if half and self._device.type == "cuda" else torch.float32  # Precision.
         self._model: Any = SegformerForSemanticSegmentation.from_pretrained(model).to(self._device, self._dtype).eval()  # Network.
         labels = {int(i): str(name).lower() for i, name in self._model.config.id2label.items()}  # Class names.
-        self._dynamic_ids = torch.tensor([i for i, name in labels.items() if name in DYNAMIC_CLASSES], device=self._device)  # Movable classes.
-        if self._dynamic_ids.numel() == 0:  # Wrong checkpoint.
-            raise ValueError(f"{model} has none of the dynamic classes {DYNAMIC_CLASSES}")
+        wanted = {c.lower() for c in classes}  # Classes to mask.
+        self._dynamic_ids = torch.tensor([i for i, name in labels.items() if name in wanted], device=self._device)  # Movable classes.
+        if self._dynamic_ids.numel() == 0:  # Wrong checkpoint or class names.
+            raise ValueError(f"{model} has none of the dynamic classes {sorted(wanted)}")
         self._height = max(32, int(round(input_height / 32)) * 32)  # Multiple of 32.
+        self._min_area = int(min_area_px)  # Speckle filter.
         self._kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * dilate_px + 1, 2 * dilate_px + 1)) if dilate_px > 0 else None  # Dilation.
         self._mean = torch.tensor(IMAGENET_MEAN, device=self._device).view(1, 3, 1, 1)  # Normalisation.
         self._std = torch.tensor(IMAGENET_STD, device=self._device).view(1, 3, 1, 1)  # Normalisation.
@@ -109,6 +117,9 @@ class SegFormerDynamicMasker(DynamicMasker):
             logits = self._model(pixel_values=((x - self._mean) / self._std).to(self._dtype)).logits  # (1, C, h/4, w/4).
             logits = torch.nn.functional.interpolate(logits.float(), size=(height, width), mode="bilinear", align_corners=False)  # Full size.
             dynamic = torch.isin(logits.argmax(dim=1)[0], self._dynamic_ids).cpu().numpy()  # Movable pixels.
+        if self._min_area > 0 and dynamic.any():  # Drop speckles.
+            _, labels_img, stats, _ = cv2.connectedComponentsWithStats(dynamic.astype(np.uint8))
+            dynamic = (stats[:, cv2.CC_STAT_AREA] >= self._min_area)[labels_img] & (labels_img > 0)
         if self._kernel is not None:  # Cover boundaries.
             dynamic = cv2.dilate(dynamic.astype(np.uint8), self._kernel) > 0
         return np.asarray(dynamic, dtype=bool)  # Mask.
