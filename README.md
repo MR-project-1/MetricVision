@@ -1,6 +1,10 @@
 # MetricVision: stereo VO on the wheelchair, real time and simulation
 
 [![CI](https://github.com/MR-project-1/MetricVision/actions/workflows/ci.yml/badge.svg)](https://github.com/MR-project-1/MetricVision/actions/workflows/ci.yml)
+[![Project page](https://img.shields.io/badge/project%20page-github.io-0891b2)](https://mr-project-1.github.io/MetricVision/)
+
+**Project page:** <https://mr-project-1.github.io/MetricVision/> (source in `site/`, built by `scripts/build_site.sh`,
+deployed by `.github/workflows/pages.yml`).
 
 Stereo visual odometry for the wheelchair's two RealSense cameras: **live** as a ROS 2 (Humble) package (part 1)
 and **offline** on recorded bags and public datasets (part 2). Both compare two approaches on the same frames, with

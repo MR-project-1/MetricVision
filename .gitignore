@@ -20,3 +20,6 @@ third_party/
 # Recorded bags (tens of GB), never committed.
 # rosbags_all may be a folder or a symlink to one; no trailing slash, which would not match a symlink.
 rosbags_all
+
+# Built project page (scripts/build_site.sh).
+_site/

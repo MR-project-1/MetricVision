@@ -1,0 +1,41 @@
+# Publish the project page (site/ + figures from assets/readme/) to GitHub Pages:
+# https://mr-project-1.github.io/MetricVision/
+# One-time setup: repository Settings -> Pages -> Build and deployment -> Source: "GitHub Actions".
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths: ["site/**", "assets/readme/**", "scripts/build_site.sh", ".github/workflows/pages.yml"]
+  workflow_dispatch:  # Manual deploys from the Actions tab.
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:  # Never cancel a deploy half-way; queue the next one.
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build and deploy
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the page
+        run: bash scripts/build_site.sh _site
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - id: deployment
+        uses: actions/deploy-pages@v4
