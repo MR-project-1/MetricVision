@@ -18,6 +18,7 @@ import csv
 import json
 import os
 import queue
+import shlex
 import signal
 import subprocess
 import sys
@@ -49,6 +50,27 @@ STUDY = ROOT / "results" / "rosbags_all"
 LIVE = ROOT / "results" / "live"
 CALIBRATION = "configs/wheelchair/rig_640x480_20261129.yaml"
 REPLAY_STYLE = {"classical": ("replay classical (live node)", "#e67e22"), "learned": ("replay learned (live node)", "#c0392b")}
+ROS_SETUP = Path("/opt/ros/humble/setup.bash")
+# Where metricvision_ros may be built: the laptop dev container builds it into /opt/ros2_ws, outside the bind-mounted
+# checkout (.devcontainer/laptop/devcontainer.json, README part 1); a native Humble install builds it into ros2_ws/.
+WORKSPACE_SETUPS = (Path("/opt/ros2_ws/install/setup.bash"), ROOT / "ros2_ws" / "install" / "setup.bash")
+
+
+def ros_setup() -> tuple[str | None, str]:
+    """Shell prefix that sources ROS 2 Humble and the built metricvision_ros workspace.
+
+    Returns:
+        (prefix, problem): ``"source ... && source ... && "`` and an empty string, or None and what is missing.
+    """
+    if not (ROS_SETUP.parent / "bin" / "ros2").is_file():  # A real install has the ros2 CLI, not just setup files.
+        return None, (
+            f"ROS 2 Humble is not installed here ({ROS_SETUP.parent}/bin/ros2 not found). "
+            "Replay from the laptop dev container (.devcontainer/laptop) or a machine with Humble."
+        )
+    workspace = next((path for path in WORKSPACE_SETUPS if path.is_file()), None)
+    if workspace is None:
+        return None, ("metricvision_ros is not built (no /opt/ros2_ws/install or ros2_ws/install). Build it with colcon as in README part 1.")
+    return f"source {shlex.quote(str(ROS_SETUP))} && source {shlex.quote(str(workspace))} && ", ""
 
 
 def evaluate(est_file: Path, ref_file: Path) -> dict[str, Any] | None:
@@ -276,13 +298,18 @@ class App:
         if not approaches:
             messagebox.showwarning("Replay", "Pick classical and/or learned.")
             return
+        prefix, problem = ros_setup()
+        if prefix is None:
+            self.say(f"[gui] replay not started: {problem}")
+            messagebox.showerror("Replay", problem)
+            return
         out = LIVE / f"replay_{self.bag.get()}_{time.strftime('%Y%m%d_%H%M%S')}"
         launch = (
-            f"ros2 launch metricvision_ros vo.launch.py bag:={self.bag_path()} rate:={self.rate.get()} calibration:={CALIBRATION} "
-            f"approaches:={','.join(approaches)} dynamic_mask:={str(self.mask.get()).lower()} "
-            f"dynamic_gate:={str(self.gate.get()).lower()} dashboard_depth:={self.depth.get()} output_dir:={out}"
+            f"ros2 launch metricvision_ros vo.launch.py bag:={shlex.quote(str(self.bag_path()))} rate:={self.rate.get()} "
+            f"calibration:={CALIBRATION} approaches:={','.join(approaches)} dynamic_mask:={str(self.mask.get()).lower()} "
+            f"dynamic_gate:={str(self.gate.get()).lower()} dashboard_depth:={self.depth.get()} output_dir:={shlex.quote(str(out))}"
         )
-        cmd = ["bash", "-c", f"source /opt/ros/humble/setup.bash && source ros2_ws/install/setup.bash && exec {launch}"]
+        cmd = ["bash", "-c", f"{prefix}exec {launch}"]
         self.say(f"[gui] ROS_DOMAIN_ID=42 {launch}")
         self.replay = Job("replay", cmd, self.lines, ros_env())
 
