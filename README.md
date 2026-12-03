@@ -1,6 +1,10 @@
 # MetricVision: stereo VO on the wheelchair, real time and simulation
 
 [![CI](https://github.com/MR-project-1/MetricVision/actions/workflows/ci.yml/badge.svg)](https://github.com/MR-project-1/MetricVision/actions/workflows/ci.yml)
+[![Project page](https://img.shields.io/badge/project%20page-github.io-0891b2)](https://mr-project-1.github.io/MetricVision/)
+
+**Project page:** <https://mr-project-1.github.io/MetricVision/> (source in `site/`, built by `scripts/build_site.sh`,
+deployed by `.github/workflows/pages.yml`).
 
 Stereo visual odometry for the wheelchair's two RealSense cameras: **live** as a ROS 2 (Humble) package (part 1)
 and **offline** on recorded bags and public datasets (part 2). Both compare two approaches on the same frames, with
@@ -46,30 +50,81 @@ ros2 launch realsense2_camera rs_launch.py camera_name:=cam2 camera_namespace:=c
 ## Part 1: Real time (ROS 2)
 
 ```bash
-ros2 launch metricvision_ros vo.launch.py                        # live: both approaches + rviz2 + graph window
+
+uv sync --all-extras --all-groups
+source /opt/ros/humble/setup.bash
+colcon --log-base /opt/ros2_ws/log build --base-paths ros2_ws/src --symlink-install \
+    --build-base /opt/ros2_ws/build --install-base /opt/ros2_ws/install
+source /opt/ros2_ws/install/setup.bash
+
+
+ros2 launch metricvision_ros vo.launch.py                        # live: both approaches + rviz2 + dashboard window
 ros2 launch metricvision_ros vo.launch.py approaches:=classical  # only the classical VO (lighter)
 ros2 launch metricvision_ros vo.launch.py record:=true           # also record a bag (~3 GB/min)
 ros2 launch metricvision_ros vo.launch.py bag:=$PWD/results/live/<run>/bag rate:=0.5   # replay a recorded run
 ```
 
-Stop with **one** Ctrl+C: the run is saved and its report written. Other options: `rviz:=false`, `plot:=false`, `window:=5`,
-`output_dir:=...`, `left_topic:=` / `right_topic:=`, `reliable_qos:=false`; all parameters are in
-`ros2_ws/src/metricvision_ros/config/vo_params.yaml`.
+Stop with **one** Ctrl+C: the run is saved and its report written. Other options: `rviz:=false`, `plot:=false`,
+`window:=0` (window BA off; on by default with 5 keyframes), `output_dir:=...`, `left_topic:=` / `right_topic:=`,
+`reliable_qos:=false`; all parameters are in `ros2_ws/src/metricvision_ros/config/vo_params.yaml`.
 
-**rviz2** opens in 3D following the chair (*Views* panel → *Top-down*) and shows four paths, all starting at the
+**More approaches and options live** (the offline front ends and filters, on the same frames):
+
+| Launch argument | What it adds | Cost |
+|---|---|---|
+| `approaches:=classical,learned,aliked` | `aliked`: ALIKED + LightGlue keyframe matching with SGBM depth (dense pipeline) | GPU, ~25 fps alone |
+| `approaches:=classical,superpoint` | `superpoint`: SuperPoint + LightGlue (cvg/LightGlue) keyframe matching, dense pipeline | GPU, ~28 fps alone |
+| `approaches:=classical,mast3r` | `mast3r`: MASt3R dense matching, dense pipeline (setup: `third_party/mast3r`, see `frontend/dense_mast3r.py`) | ~2 fps; fills a 4 GB GPU, run it with `classical` only |
+| `dynamic_mask:=false` | people masking (SegFormer) is **on by default**: no features on people; red in the dashboard, darkened in the debug image | GPU, small |
+| `dynamic_gate:=true` | tracks whose new stereo depth disagrees with their landmark (moving or occluded) are dropped | CPU, none |
+| `depth_prior:=true` | Depth Anything V2 depth as gated priors in the window BA | GPU; no effect indoors (see below) |
+
+Any approach can come first (it drives `/vo/*`); the others publish `/vo_<name>/*` and get their own colour in rviz2,
+the graph window and the report. The log line counts the tracks `dropped as moving` and the state of each approach.
+
+Measured on `small_run_01` replayed through the node (ATE vs wheel odometry, 3 approaches at once):
+
+| Setting | classical | learned | aliked |
+|---|---|---|---|
+| default before (no window BA) | 0.034 m | 0.028 m | 0.027 m |
+| window BA (now the default) | 0.031 m | 0.025 m | – |
+| + `dynamic_mask` + `dynamic_gate` | 0.037 m | 0.026 m | 0.028 m |
+
+Notes: the SegFormer model is trained on street scenes and calls chair/table legs and floor clutter "vehicles", so
+`configs/wheelchair.yaml` masks **people only** (`dynamic_masker.params.classes`) and drops blobs under 600 px
+(`min_area_px`: the network leaves 50–300 px "person" speckles on chair casters); masking all its classes made
+classical 3× worse. The empty-lab bags have no one walking, so the filters cannot show a gain there; they are for
+runs with people around. The depth prior only adds a prior where stereo is weak (σZ/Z > 5 %); with the 0.42 m
+baseline indoors (3–8 m, σZ/Z ≈ 2 %) that never happens, so it changes nothing here (it is for outdoor/far scenes).
+
+**rviz2** opens in 3D following the chair (*Views* panel → *Top-down*) and shows the paths, all starting at the
 first VO frame: **green** = wheel odometry `/odom`, **orange** = lidar odometry `/Odometry`, **blue** = classical VO,
-**purple** = learned VO; plus the VO landmarks (points) and the debug image (keypoints, stereo matches, inliers).
+**purple** = learned VO (teal = aliked, magenta = superpoint, sienna = mast3r when running); plus the VO landmarks (points) and the debug image (keypoints, stereo matches, inliers).
 A reference that jumps faster than 3 m/s (diverged) stops being drawn.
 
-**Graph window** (opens with the launch, `plot:=false` to skip): the same four paths from above and each VO's
-distance to the reference over time, with two buttons, the proof to keep:
+**Dashboard window** (opens with the launch, `dashboard:=false` to skip; its own process, so it never slows the VO):
 
-- **Save graph**: this figure as `results/live/<run>/plots/live_<time>.png`;
-- **Save full report**: data, plots, video so far and `report.html` written **now**, while the VO keeps running.
+| Panel | Shows |
+|---|---|
+| People mask | the left camera with the people masked in red (no features there); "off" when started with `dynamic_mask:=false` |
+| Stereo depth | SGBM depth of the rectified pair as a heat map: **near = red, far = blue**, scale 0.9–10 m, black = no depth |
+| VO view | `/vo/debug_image`: keypoints, stereo matches, inliers, numbers |
+| Paths + difference | wheel, lidar and every VO approach from above; each VO's distance to the reference over time |
+| Heading | heading from the start of every VO approach, the wheels, the lidar and the **IMU gyro** (`/livox/imu`, dashed): a rotation reference even when the chair is pushed by hand or DLIO is down |
+| References line | per reference: rate, distance moved, or **NO DATA** / **STOPPED** (e.g. `lidar odom /Odometry: NO DATA` when DLIO is not publishing; `moved 0.00 m` when the wheels are disengaged) |
+
+While it runs it **records** `dashboard.webm` (the whole window), `depth.webm` and `people_mask.webm` into the run
+folder, in real time (frames are repeated when the CPU is busy). Buttons:
+
+- **Save snapshot**: the window as `results/live/<run>/plots/dashboard_<time>.png`;
+- **Save full report**: data, plots, videos so far and `report.html` written **now**, while the VO keeps running.
+
+On Ctrl+C the videos are closed, `plots/dashboard_final.png` is saved and `report.html` embeds all four videos.
+The older graph-only window is still there with `plot:=true`.
 
 The same save from a terminal: `ros2 service call /vo/save std_srvs/srv/Trigger`.
 
-**Topics**: `/vo/odom`, `/vo/path` (classical), `/vo_learned/odom`, `/vo_learned/path`, `/vo/wheel_path`,
+**Topics**: `/vo/odom`, `/vo/path` (classical), `/vo_<approach>/odom` and `/vo_<approach>/path` (learned, aliked, ...), `/vo/wheel_path`, `/vo/rectified/{left,right,camera_info}` and `/vo/dynamic_mask` (only while the dashboard runs),
 `/vo/lidar_path`, `/vo/reference_path`, `/vo/reference_odom`, `/vo/landmarks`, `/vo/debug_image`, TF
 `vo_odom → vo_base_footprint`. **Service**: `/vo/save` (std_srvs/Trigger).
 
@@ -80,9 +135,11 @@ results/live/<YYYYmmdd_HHMMSS>/
   report.html      open this: approach comparison, notes, video, interactive charts (works offline)
   summary.md       headline numbers as text
   video.webm       what the VO saw, 5 fps
+  dashboard.webm   the dashboard window; depth.webm (heat map, near = red); people_mask.webm (masked people in red)
+  data/imu_heading.csv  IMU gyro heading (from the dashboard); record:=true also records /livox/imu in bag/
   run_info.yaml    settings, calibration, frame counts, self-calibration, git commit
-  plots/           trajectory_topdown, position_heading, difference, tracking (+ live_*.png from the graph window)
-  data/            vo.tum (classical), vo_learned.tum, lidar.tum, odom.tum, frames*.csv, metrics.json
+  plots/           trajectory_topdown, position_heading, difference, tracking, dashboard_final (+ dashboard_*.png snapshots)
+  data/            vo.tum (classical), vo_<approach>.tum, lidar.tum, odom.tum, frames*.csv (incl. dynamic_rejected), metrics.json
   calibration/     rig_at_start.yaml (+ rig_selfcal.yaml)
   bag/             only with record:=true
 ```
@@ -98,6 +155,9 @@ report with `python -m metricvision.evaluation.live_report results/live/<run>`.
   than 1.5 px off (22 px → 0.25 px in 0.4 s). The baseline length (0.419 m) is kept.
 - **Other camera modes.** A camera streaming 1280×720 is mapped onto the 640×480 calibration through its
   `camera_info` (exact scale + shift of the same sensor).
+- **Lost tracking.** While lost, the pose coasts on the last motion, which is halved every failed frame: a long
+  loss holds still instead of running away (the learned VO once coasted 3.5 m and 2.3 m into the floor in 30 s of
+  standing still), and the motion-seeded tracking can lock on again.
 - **Broken references.** A reference that jumps faster than 3 m/s (DLIO diverged in one run) is cut there; a
   chair pushed by hand (lidar moves, wheels don't) is flagged.
 - **Diagnostics.** Every 5 s the log reports tracked points, inliers and image brightness, with a hint when tracking
@@ -185,6 +245,75 @@ Reading: the learned front end does **not** beat the classical one overall with 
 wheelchair bags (slightly lower per-frame RPE, length ratio closer to 1), worse on KITTI 00 (ATE 7.6 vs 6.6 m) and
 lost its heading on `small_run_02` (42° vs 0.3°), at about half the speed on the laptop GPU (7–13 vs 13–25 fps).
 
+### Bag study 2026-11-29: four variants per bag, against the lidar
+
+`scripts/run_bag_study.sh` runs every bag in `rosbags_all/` separately with **classical**, **classical_dynamic**
+(people mask + dynamic gate), **learned** and **learned_dynamic**, all with the window BA, against DLIO `/Odometry`
+(config `configs/wheelchair_20261129.yaml`, rig `configs/wheelchair/rig_640x480_20261129.yaml`), and counts the frames
+with a person in view (`scripts/people_in_bag.py`). Report: `results/rosbags_all/report.html`.
+
+**Only `run_static_1` could be evaluated**; the other three bags (`run_static_2`, `run_human_short`,
+`run_human_long_loop`) kept just 5–47 stereo pairs of 50–150 s (gaps of 10–23 s: the recording also took the depth
+streams and point clouds, 36 GB for 154 s, and dropped the colour images) and were deleted. `run_static_1` (17.5 m loop, 369° of turns) has a person
+walking in front of the chair in 65 % of its frames, up to 87 % of the image at t ≈ 92 s.
+
+| run_static_1 | Tracking lost | ATE | End difference | Drift | Speed |
+|---|---|---|---|---|---|
+| classical | 2.7 % | **0.27 m** | 0.83 m | **4.8 %** | 23.5 fps |
+| classical_dynamic | 2.9 % | 0.99 m | 3.19 m | 18.5 % | 18.2 fps |
+| learned | 5.3 % | 2.44 m | 7.7 m | 44.7 % | 8.4 fps |
+| learned_dynamic | 6.0 % | 2.51 m | 8.0 m | 46.3 % | 7.7 fps |
+
+Findings:
+- **Scale is right**: on straight stretches VO and lidar distances agree within 0–2 % and turn angles within 1°
+  (classical −91.1° vs −90.4°): the MC-Calib baseline (0.4416 m) is correct.
+- **Calibration**: cam2 looks down ~15° relative to cam1 (in the raw images the scene sits ~106 px higher in cam2).
+  The new MC-Calib has the right baseline but only 0.7° of relative pitch (rows 122 px apart with it), although the
+  cameras did not move after it: its rotation is off, so the rotation is fitted to the bag images (rows within 0.3 px).
+  The camera-to-chair pose was refitted to the lidar (4.5° pitch, 8.3° yaw).
+- **The bag and the references are fine** (lidar and wheels agree, 17.46 vs 17.21 m); the errors come from the VO in
+  **turns** and from the person filling the view at t ≈ 92 s.
+- **Learned fails in turns because it tracks few points** (~54 vs ~200 for classical): SuperPoint found only 150–550
+  keypoints per image and the KLT sub-pixel refinement dropped ~45 % of the LightGlue matches, so 1–3° of rotation
+  between frames already failed 43 % of the time (classical 7 %). Two new options of the learned front end, on in the
+  wheelchair configs: `keypoint_threshold: 0.001` and `keep_unrefined: true` (keep the LightGlue match when refinement
+  fails): tracked points 54 → 101, failed frames 109 → 49, ATE 3.70 → 2.44 m. Still far behind classical.
+- **Dynamic filtering**: the dynamic gate alone is neutral (ATE 0.269 m); the people mask removes exactly the person,
+  but both masked and unmasked runs lose tracking at t ≈ 50 s (weak texture) and t ≈ 90 s (person covers 87 %), and
+  the masked run recovered worse. No VO can track through a person filling the view; one bag is not enough to rank them.
+- **Record leaner** (colour, camera_info, odometry, IMU, tf only; depth off) to keep all images; see the README of the
+  live part (`record:=true`) or record those topics by hand.
+
+### Re-recorded bags (2026-11-30): demo with people around the chair
+
+The lean re-recording kept every image: `run_static_loop`, `run_static_loop2`, `run_human_loop` and
+`run_human_long_loop` (150–217 s each, `/cam1`, `/cam2`, DLIO `/Odometry`, wheel `/odom`). On `run_human_long_loop`
+(a 28 m loop, a person in view in 37 % of the frames):
+
+![Dynamic filtering on the wheelchair and every path against the lidar](assets/readme/wheelchair_demo.jpg)
+
+*Left: four frames with people walking past (sparse pipeline, people mask + dynamic gate). Red tint: people mask;
+green: tracks kept; red ×: tracks dropped because a person walked onto them; yellow ○: dropped by the gate (none
+here). No feature is ever started inside the mask, so only 1–9 tracks per frame need dropping. Right: the four study
+variants and the wheel odometry, SE(3)-aligned to the lidar.*
+
+| run_human_long_loop | ATE vs lidar |
+|---|---|
+| classical | **0.46 m** |
+| classical_dynamic | 0.65 m |
+| learned | 0.79 m |
+| learned_dynamic | 0.58 m |
+
+Single runs on one bag: dynamic filtering helps the learned front end here and not the classical one. The results of
+all four re-recorded bags are in `results/rosbags_all/report.html` after the study.
+
+```bash
+ln -sfn "/path/to/ros_bags/new" rosbags_all                    # the bags (rosbags_all/ is git-ignored)
+JOBS=1 scripts/run_bag_study.sh                                 # four variants per bag, against the lidar
+uv run python scripts/make_wheelchair_demo.py --bag rosbags_all/run_human_long_loop \
+  --out docs/final/figures/wheelchair_demo.pdf assets/readme/wheelchair_demo.jpg   # this figure (SegFormer on the CPU)
+```
+
 ### Wheelchair data notes
 
 - cam1 is the **left** camera (the TF labels are swapped); the cameras are not hardware-synced (~23 ms offset,
@@ -205,6 +334,7 @@ comes from:
 | Baseline **length** (0.419 m) | **MC-Calib** (ChArUco board, 1280×720): `configs/wheelchair/mc_calib_1280x720.yaml` | `--mc-calib` of `calibrate_rig_from_bags.py` |
 | Stereo **rotation** + baseline direction | still frames of a bag (SIFT + essential matrix + Sampson refinement) | `scripts/calibrate_rig_from_bags.py` |
 | Camera → wheelchair rotation | VO vs wheel odometry on a driving bag (turns give the up axis, straight driving the forward axis) | `scripts/estimate_camera_to_base.py` |
+| Camera → wheelchair **position** (x, y) | VO vs lidar odometry on live runs with turns (a wrong position swings the VO base along a wrong arc in every turn) | `scripts/estimate_camera_offset.py results/live/<run> ...` |
 | Live drift of the stereo rotation | live left/right matches, at start and when tracking fails | the node (`auto_stereo_calib`) |
 
 Why not MC-Calib alone: its rotation was already stale for the recorded bags (~20 px row misalignment), because
@@ -226,7 +356,10 @@ Files: `rig_640x480.yaml` = rig of the recorded bags (offline runs, `configs/whe
    uv run python scripts/calibrate_rig_from_bags.py results/live/<run>/bag \
        --mc-calib configs/wheelchair/mc_calib_1280x720.yaml --out configs/wheelchair/rig_640x480_live.yaml
    ```
-   It prints the vertical disparity before/after (aim for a median below 1 px). This writes `body_from_left` from
+   **MC-Calib has priority**: its baseline length is always used, and its rotation too when it lines up the rectified
+   rows of the still frames (median under `--mc-calib-max-dy`, 1 px). Otherwise the script warns and uses the rotation
+   re-estimated from the images (2026-11-29: the MC-Calib rotation left the rows 122 px apart, so the VO tracked 0
+   points with it, 223 with the re-estimated one). It prints the vertical disparity of both (aim for a median below 1 px). This writes `body_from_left` from
    `/tf_static`, which is ~7° off, so continue with step 4.
 4. Correct the camera → wheelchair rotation from the driving part (needs a classical run of that bag first):
    ```bash
@@ -480,7 +613,7 @@ uv run python scripts/check_mono_depth.py --config configs/kitti.yaml --dataset-
 Results of the final-phase experiments (Nov 2026). **Code status:** the numbers below were produced with commit
 `f3a98c4` (GTSAM window BA, loop closure, confidence weighting), which replaces the window BA and the Depth Anything
 V2 prior and is not merged here. This branch now carries its own integrated versions that keep everything above
-intact (see [docs/FINAL_ADDITIONS.md](docs/FINAL_ADDITIONS.md)):
+intact (see [FINAL_ADDITIONS.md](FINAL_ADDITIONS.md)):
 
 ```bash
 uv sync --extra factorgraph                       # GTSAM
@@ -488,7 +621,11 @@ uv sync --extra factorgraph                       # GTSAM
 uv run metricvision run configs/kitti.yaml --dataset-root ~/datasets/kitti --pipeline sparse --window 5 \
     --set odometry.window_solver=gtsam --set odometry.loop_closure=true --run-name loop_thumb
 # -> trajectory.tum (causal output) and trajectory_loop.tum (smoothed pose graph), errors_loop in summary.json
-scripts/run_ablations.sh                          # RQ1 rig modes, BA solvers, loop closure + paired statistics
+scripts/run_ablations.sh                          # RQ1-RQ3, BA solvers, loop closure, statistics + report tables
+# RQ3: right camera yawed 0.1 deg, rigidity monitor on (alarm fields in summary.json)
+uv run metricvision run configs/kitti.yaml --dataset-root ~/datasets/kitti --pipeline sparse \
+    --set rig_perturbation.rotation_deg=[0,0.1,0] --set odometry.rigidity_monitor_interval=5 --run-name rq3_yaw0.1
+uv run python scripts/make_tables.py --results results --kitti-poses ~/datasets/kitti/poses   # -> results/tables/
 ```
 
 Re-run the rows below with this branch before quoting them for it. The SuperPoint+LightGlue front end is on this
@@ -732,7 +869,8 @@ check the Jacobians against finite differences and the covariance against Monte 
 
 ```
 ros2_ws/src/metricvision_ros/    ROS 2 package: launch/vo.launch.py, config/vo_params.yaml, rviz/vo.rviz
-src/metricvision/ros/            vo_node.py (live VO, both approaches, saving, /vo/save), vo_plot.py (graph window)
+src/metricvision/ros/            vo_node.py (live VO, all approaches, saving, /vo/save), vo_dashboard.py (dashboard
+                                 window + videos), vo_plot.py (graph-only window)
 src/metricvision/                VO library: frontend/ (classical, learned), backend/ (rigid-rig LM, window BA),
                                  calibration/ (stereo self-calibration), datasets/ (rosbag, KITTI, EuRoC, synthetic),
                                  depth/ (SGBM, Depth Anything V2), evaluation/ (metrics, live report), viz/, cli.py

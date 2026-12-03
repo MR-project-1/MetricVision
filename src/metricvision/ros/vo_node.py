@@ -88,6 +88,16 @@ def _git_commit() -> str:
         return "unknown"
 
 
+def mono8_msg(header: Header, image: np.ndarray) -> Image:
+    """A grayscale ``sensor_msgs/Image`` (fast path: bytes copied once, not range-checked per pixel)."""
+    msg = Image()
+    msg.header = header
+    msg.height, msg.width = image.shape[:2]
+    msg.encoding, msg.step = "mono8", image.shape[1]
+    msg.data = array.array("B", np.ascontiguousarray(image, dtype=np.uint8).tobytes())
+    return msg
+
+
 def append_path_pose(path: PathMsg, pose: PoseStamped, min_step_m: float, min_turn_deg: float, max_poses: int) -> bool:
     """Add a pose to a growing nav_msgs/Path only when it moved, and keep the path bounded.
 
@@ -121,7 +131,60 @@ def append_path_pose(path: PathMsg, pose: PoseStamped, min_step_m: float, min_tu
 
 cv2.setNumThreads(2)  # The wheelchair stack shares the CPU: one thread per core (71 in total) only adds contention.
 
-APPROACH_FRONTENDS = {"classical": "fast_orb_klt", "learned": "superpoint_lightglue"}  # Approach -> sparse stereo front end.
+# Approach -> (VO pipeline, front end). The sparse ones are rigid-rig stereo front ends (frame-to-frame KLT tracks,
+# rig LM + window BA); the dense ones are pairwise keyframe matchers with SGBM stereo depth (frontend/lightglue_matchers.py
+# and frontend/dense_mast3r.py). classical/learned follow the node's ``pipeline`` parameter (sparse by default).
+APPROACHES: dict[str, tuple[str | None, str]] = {
+    "classical": (None, "fast_orb_klt"),  # FAST + ORB + KLT, CPU.
+    "learned": (None, "superpoint_lightglue"),  # SuperPoint + LightGlue (HF + Kornia), rig-filtered, KLT sub-pixel, GPU.
+    "aliked": ("dense", "aliked_lightglue"),  # ALIKED + LightGlue (cvg/LightGlue) keyframe matching + SGBM depth, GPU.
+    "superpoint": ("dense", "superpoint_lightglue"),  # SuperPoint + LightGlue (cvg/LightGlue) keyframe matching + SGBM depth, GPU.
+    "mast3r": ("dense", "mast3r"),  # MASt3R dense matching + SGBM depth, GPU (slow: ~1-3 fps on a laptop).
+}
+APPROACH_FRONTENDS = {name: frontend for name, (_, frontend) in APPROACHES.items()}  # Approach -> front end name.
+
+
+# The parallel approaches build in background threads, one at a time (_BUILD_LOCK): importing kornia / LightGlue /
+# transformers from two threads at once fails ("partially initialized module"). The main pipeline never takes this
+# lock: a parallel approach may hold it for minutes while it downloads its weights (first run, slow network), and the
+# main VO must not wait for that. preload_learned_modules() imports the libraries once, before any thread starts.
+_BUILD_LOCK = threading.Lock()
+
+
+def preload_learned_modules() -> list[str]:
+    """Import the optional network libraries in the main thread (so no two threads import them at once).
+
+    Returns:
+        The modules that could not be imported (their approaches will report it when they build).
+    """
+    import importlib
+
+    missing = []
+    for name in ("torch", "kornia.feature", "kornia.color", "transformers", "lightglue"):
+        try:
+            importlib.import_module(name)
+        except Exception:  # noqa: BLE001 - optional extra not installed.
+            missing.append(name)
+    if "transformers" not in missing:  # Lazy module: resolve the model classes now as well.
+        import transformers
+
+        for cls in ("SuperPointForKeypointDetection", "SegformerForSemanticSegmentation", "AutoModelForDepthEstimation"):
+            getattr(transformers, cls, None)
+    return missing
+
+
+def build_locked(config: ExperimentConfig, camera: Any) -> Any:
+    """``build_odometry`` under ``_BUILD_LOCK`` (parallel approaches only)."""
+    with _BUILD_LOCK:
+        return build_odometry(config, camera)
+
+
+def approach_config(base: ExperimentConfig, name: str) -> ExperimentConfig:
+    """The pipeline configuration of one live approach (see ``APPROACHES``)."""
+    pipeline, frontend = APPROACHES[name]
+    if pipeline == "dense":
+        return base.with_overrides(pipeline="dense", matcher=frontend)
+    return base.with_overrides(stereo_frontend=frontend)
 
 
 class _ParallelApproach:
@@ -135,7 +198,7 @@ class _ParallelApproach:
     def __init__(self, node: StereoVONode, name: str, config: ExperimentConfig) -> None:
         self.node, self.name, self.config = node, name, config
         self.trajectory = Trajectory()
-        self.frames: list[tuple[float, int, int, float]] = []  # (stamp, tracking_ok, inliers, ms).
+        self.frames: list[tuple[float, int, int, float, int]] = []  # (stamp, tracking_ok, inliers, ms, dynamic_rejected).
         self.processed = self.dropped = 0
         self.status = "loading"
         self.base_offset = np.eye(4)
@@ -155,7 +218,7 @@ class _ParallelApproach:
     def rebuild(self, camera: Any) -> None:
         """(Re)create the pipeline for ``camera``; the path continues from its last pose."""
         try:
-            odometry = build_odometry(self.config, camera)
+            odometry = build_locked(self.config, camera)
             odometry.reset()
         except Exception as exc:  # noqa: BLE001 - e.g. no GPU / weights: keep the main VO running.
             self.status = f"failed: {exc}"
@@ -166,7 +229,8 @@ class _ParallelApproach:
                 self.base_offset = self.trajectory.poses[-1]
             self.odometry = odometry
             self.status = "running"
-        self.node.get_logger().info(f"{self.name} approach ready ({self.config.stereo_frontend.name}) -> /vo_{self.name}/odom, /vo_{self.name}/path")
+        frontend = self.config.stereo_frontend.name if self.config.pipeline == "sparse" else self.config.matcher.name
+        self.node.get_logger().info(f"{self.name} approach ready ({self.config.pipeline}: {frontend}) -> /vo_{self.name}/odom, /vo_{self.name}/path")
 
     def submit(self, stamp: float, ros_stamp: Any, left: np.ndarray, right: np.ndarray) -> None:
         """Hand over the newest rectified pair (an unprocessed older one is dropped)."""
@@ -209,7 +273,7 @@ class _ParallelApproach:
             st = result.stats
             with self.cv:
                 self.trajectory.append(stamp, pose)
-                self.frames.append((stamp, int(bool(st.tracking_ok)), int(st.num_pnp_inliers), float(st.total_ms)))
+                self.frames.append((stamp, int(bool(st.tracking_ok)), int(st.num_pnp_inliers), float(st.total_ms), int(st.dynamic_rejected)))
             self.processed += 1
             msg = Odometry()
             msg.header.stamp, msg.header.frame_id, msg.child_frame_id = ros_stamp, node._odom_frame, f"{self.name}_{node._base_frame}"
@@ -261,11 +325,33 @@ class StereoVONode(Node):
         # threads and publish /vo_<name>/*. classical = FAST/ORB + KLT, learned = SuperPoint + LightGlue (GPU); both
         # use the same rigid-rig LM (+ window BA), so the run compares the front ends under one back end.
         approaches = [a.strip() for a in str(self.declare_parameter("approaches", "classical,learned").value).split(",") if a.strip()]
-        unknown = [a for a in approaches if a not in APPROACH_FRONTENDS]
+        unknown = [a for a in approaches if a not in APPROACHES]
         if not approaches or unknown:
-            raise ValueError(f"approaches must be a comma list of {sorted(APPROACH_FRONTENDS)}, got {approaches}")
-        base = ExperimentConfig.from_yaml(Path(config_path)).with_overrides(pipeline=pipeline, window=window if window >= 0 else None)
-        config = base.with_overrides(stereo_frontend=APPROACH_FRONTENDS[approaches[0]])
+            raise ValueError(f"approaches must be a comma list of {sorted(APPROACHES)}, got {approaches}")
+        # Robustness options, applied to every approach:
+        #   dynamic_mask: SegFormer (Cityscapes) masks people and vehicles; no features are detected or tracked there.
+        #   dynamic_gate: drop tracks whose new stereo point disagrees with their landmark (moving or occluded; sparse only).
+        #   depth_prior:  Depth Anything V2 metric depth as gated priors in the window BA (sparse only; needs window > 0).
+        dynamic_mask = bool(self.declare_parameter("dynamic_mask", False).value)
+        dynamic_gate = bool(self.declare_parameter("dynamic_gate", False).value)
+        depth_prior = bool(self.declare_parameter("depth_prior", False).value)
+        base = ExperimentConfig.from_yaml(Path(config_path)).with_overrides(
+            pipeline=pipeline,
+            window=window if window >= 0 else None,
+            dynamic_mask=dynamic_mask,
+            dynamic_gate=dynamic_gate,
+            depth_prior=depth_prior,
+        )
+        if depth_prior and base.odometry.window_size <= 0:
+            self.get_logger().warn("depth_prior needs the window BA: using window 5")
+            base = base.with_overrides(window=5)
+            window = 5
+        config = approach_config(base, approaches[0])
+        if any(APPROACHES[a][1] != "fast_orb_klt" for a in approaches) or dynamic_mask or depth_prior:
+            missing = preload_learned_modules()
+            if missing:
+                self.get_logger().warn(f"not installed: {', '.join(missing)} (uv sync --all-extras); approaches needing them will fail")
+        self._dynamic_on = dynamic_mask or dynamic_gate
         self._approach = approaches[0]
         params: dict[str, Any] = dict(config.dataset.params)
         left_topic = self.declare_parameter("left_topic", params.get("left_topic", "/cam1/cam1/color/image_raw")).value
@@ -290,6 +376,13 @@ class StereoVONode(Node):
             "topics": {"left": left_topic, "right": right_topic},
             "stereo_pair_slop_s": slop,
             "approaches": {"main": approaches[0], "parallel": approaches[1:]},
+            "front_ends": {name: f"{approach_config(base, name).pipeline}:{APPROACH_FRONTENDS[name]}" for name in approaches},
+            "options": {
+                "dynamic_mask": dynamic_mask,
+                "dynamic_gate": dynamic_gate,
+                "depth_prior": depth_prior,
+                "ba_window": base.odometry.window_size,
+            },
         }
         if self._output_dir:
             calib_dir = Path(self._output_dir).resolve() / "calibration"
@@ -313,6 +406,13 @@ class StereoVONode(Node):
         self._path_pub = self.create_publisher(PathMsg, "/vo/path", 10)
         self._tf = TransformBroadcaster(self) if self._publish_tf else None
         self._debug_pub = self.create_publisher(Image, "/vo/debug_image", 2)
+        # For the dashboard (vo_dashboard: depth heat map, people mask): rectified pair + camera + mask, at
+        # dashboard_rate_hz and only while someone subscribes.
+        self._rect_pubs = (self.create_publisher(Image, "/vo/rectified/left", 2), self.create_publisher(Image, "/vo/rectified/right", 2))
+        self._rect_info_pub = self.create_publisher(CameraInfo, "/vo/rectified/camera_info", 2)
+        self._mask_pub = self.create_publisher(Image, "/vo/dynamic_mask", 2)
+        self._dash_period = 1.0 / max(float(self.declare_parameter("dashboard_rate_hz", 5.0).value), 0.5)
+        self._dash_last = 0.0
         self._landmark_pub = self.create_publisher(PointCloud2, "/vo/landmarks", 2)
         self._reference_pub = self.create_publisher(PathMsg, "/vo/reference_path", 10)
         self._reference_odom_pub = self.create_publisher(Odometry, "/vo/reference_odom", 10)  # /odom pose, vo_odom frame.
@@ -365,7 +465,7 @@ class StereoVONode(Node):
         self._path.header.frame_id = self._odom_frame
         self._trajectory = Trajectory()
         # Per-frame health (saved as frames.csv, summarised in the 5 s log line): why tracking works or not.
-        self._frames: list[tuple[float, int, int, int, int, int, float, float, float, float, float]] = []
+        self._frames: list[tuple[float, int, int, int, int, int, float, float, float, float, float, int]] = []
         self._frames_reported = 0
 
         self._lock = threading.Condition()
@@ -376,7 +476,7 @@ class StereoVONode(Node):
         self._running = True
         self._worker = threading.Thread(target=self._loop, daemon=True)
         self._worker.start()
-        self._parallel = [_ParallelApproach(self, name, base.with_overrides(stereo_frontend=APPROACH_FRONTENDS[name])) for name in approaches[1:]]
+        self._parallel = [_ParallelApproach(self, name, approach_config(base, name)) for name in approaches[1:]]
         self._debug_worker = threading.Thread(target=self._debug_loop, daemon=True)  # Rendering never blocks the VO.
         self._debug_worker.start()
 
@@ -409,7 +509,7 @@ class StereoVONode(Node):
         self._rectifier = StereoRectifier(rig, alpha=self._rect_alpha, clahe=self._rect_clahe)
         self._body_from_camera = self._rectifier.body_from_camera
         self._camera_from_body = invert_pose(self._body_from_camera)
-        self._odometry = build_odometry(self._config, self._rectifier.camera)
+        self._odometry = build_odometry(self._config, self._rectifier.camera)  # Never waits for a parallel approach.
         self._odometry.reset()
         for approach in getattr(self, "_parallel", []):
             approach.rebuild(self._rectifier.camera)
@@ -602,6 +702,7 @@ class StereoVONode(Node):
                     float(left_raw.std()),
                     float(right_raw.std()),
                     float(st.total_ms),
+                    int(st.dynamic_rejected),
                 )
             )
             try:
@@ -688,10 +789,31 @@ class StereoVONode(Node):
 
         with self._viz_lock:
             self._viz.record(index, left, result, reference)  # Trajectory history (cheap).
+        mask = getattr(self._odometry, "_dynamic_mask", None)  # People masked this frame (dynamic_mask; sparse pipeline).
+        now = time.monotonic()
+        if now - self._dash_last >= self._dash_period and self._rect_pubs[0].get_subscription_count() > 0:
+            self._dash_last = now
+            self._publish_dashboard(Header(stamp=ros_stamp, frame_id="vo_rectified"), left, right, mask)
         if self._save_video or self._debug_pub.get_subscription_count() > 0:  # Hand the newest frame to the debug worker.
+            if mask is not None and mask.shape == left.shape[:2] and mask.any():
+                left = left.copy()
+                left[mask] = left[mask] // 3  # Shown darkened in /vo/debug_image and the video.
             with self._debug_cv:
                 self._debug_job = (ros_stamp, index, left, right, result)
                 self._debug_cv.notify()
+
+    def _publish_dashboard(self, header: Header, left: np.ndarray, right: np.ndarray, mask: np.ndarray | None) -> None:
+        """Rectified pair, its camera (P with Tx = -fx * B, as a ROS stereo pair) and the people mask, same stamp."""
+        cam = self._rectifier.camera
+        info = CameraInfo()
+        info.header, info.width, info.height = header, cam.width, cam.height
+        info.k = [cam.fx, 0.0, cam.cx, 0.0, cam.fy, cam.cy, 0.0, 0.0, 1.0]
+        info.p = [cam.fx, 0.0, cam.cx, -cam.fx * cam.baseline, 0.0, cam.fy, cam.cy, 0.0, 0.0, 0.0, 1.0, 0.0]
+        self._rect_info_pub.publish(info)
+        if mask is not None and mask.shape == left.shape[:2]:
+            self._mask_pub.publish(mono8_msg(header, mask.astype(np.uint8) * 255))
+        self._rect_pubs[1].publish(mono8_msg(header, right))
+        self._rect_pubs[0].publish(mono8_msg(header, left))  # Last: the dashboard pairs on the left image.
 
     def _debug_loop(self) -> None:
         """Render and publish ``/vo/debug_image`` for the newest frame, at most ``debug_rate_hz``."""
@@ -820,6 +942,9 @@ class StereoVONode(Node):
         left, right = self._image_counts
         log = self.get_logger()
         log.info(f"images left {left} right {right}, pairs received {self._received}, processed {self._processed}, dropped {self._dropped}")
+        loading = [a.name for a in self._parallel if a.status == "loading"]
+        if loading:
+            log.info(f"{', '.join(loading)} still loading its networks (the first run downloads the weights); the main VO runs meanwhile")
         recent = self._frames[self._frames_reported :]
         self._frames_reported = len(self._frames)
         if recent:
@@ -830,6 +955,10 @@ class StereoVONode(Node):
                 f"PnP inliers {np.median(a[:, 4]):.0f}, new detections {np.median(a[:, 5]):.0f} | brightness L {a[:, 6].mean():.0f} "
                 f"R {a[:, 7].mean():.0f}, contrast L {a[:, 8].mean():.0f} R {a[:, 9].mean():.0f} | {np.median(a[:, 10]):.0f} ms/frame"
             )
+            if self._dynamic_on:
+                line += f" | dropped as moving {int(a[:, 11].sum())}"
+            for approach in self._parallel:
+                line += f" | {approach.name}: {approach.processed} frames, {approach.status}"
             if ok < 0.5 * len(a):
                 hints = []
                 if min(a[:, 6].mean(), a[:, 7].mean()) < 25 or min(a[:, 8].mean(), a[:, 9].mean()) < 12:
@@ -917,13 +1046,17 @@ class StereoVONode(Node):
         outputs = [("vo.tum", vo), ("odom.tum", odom), ("lidar.tum", lidar)]
         for approach in self._parallel:
             outputs.append((f"vo_{approach.name}.tum", approach.snapshot()))
-            rows_p = "".join(f"{t:.6f},{ok},{inl},{ms:.1f}\n" for t, ok, inl, ms in list(approach.frames))
-            atomic(data / f"frames_{approach.name}.csv", lambda tmp, r=rows_p: tmp.write_text("stamp,tracking_ok,pnp_inliers,total_ms\n" + r))
+            rows_p = "".join(f"{t:.6f},{ok},{inl},{ms:.1f},{dyn}\n" for t, ok, inl, ms, dyn in list(approach.frames))
+            atomic(
+                data / f"frames_{approach.name}.csv",
+                lambda tmp, r=rows_p: tmp.write_text("stamp,tracking_ok,pnp_inliers,total_ms,dynamic_rejected\n" + r),
+            )
         for name, trajectory in outputs:
             if len(trajectory):
                 atomic(data / name, lambda tmp, tr=trajectory: write_tum(tr, tmp))
         header = (
-            "stamp,tracking_ok,tracked,with_depth,pnp_inliers,new_detections,brightness_left,brightness_right,contrast_left,contrast_right,total_ms"
+            "stamp,tracking_ok,tracked,with_depth,pnp_inliers,new_detections,brightness_left,brightness_right,contrast_left,contrast_right,total_ms,"
+            "dynamic_rejected"
         )
         rows = "".join(",".join(f"{v:.6f}" if isinstance(v, float) else str(v) for v in row) + "\n" for row in frames)
         atomic(data / "frames.csv", lambda tmp: tmp.write_text(header + "\n" + rows))

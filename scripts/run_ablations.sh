@@ -22,11 +22,17 @@
 #   loop_dinov2        ba_gtsam + loop closure, DINOv2 descriptor
 #   KITTI only, baseline perturbed by +-1% (sensitivity of metric scale to extrinsic error):
 #   vo_b099 / vo_b101, rig_averaged_b101
+#   RQ3 (RQ3_SEQS, default "00 05", and EuRoC): right camera rotated (pitch / yaw / roll, degrees) for every rig mode,
+#   with the rigidity monitor on and the stereo row tolerance widened to 3 px (so a pitch is measured, not just lost):
+#   rq3_<mode>_<axis><deg>, e.g. rq3_rigid_yaw0.1, rq3_averaged_pitch0.05, plus rq3_<mode>_clean
+# Then: results/stats/*.json (paired tests) and results/tables/ (Markdown, LaTeX, CSV) via scripts/make_tables.py.
 set -euo pipefail
 
 KITTI_ROOT=${KITTI_ROOT:-/data/kitti}
 EUROC_ROOT=${EUROC_ROOT:-/data/euroc/MH_01_easy}
 SEQS=${SEQS:-"00 05 07"}
+RQ3_SEQS=${RQ3_SEQS:-"00 05"}
+RQ3=${RQ3:-1}
 JOBS=${JOBS:-3}
 DINOV2=${DINOV2:-1}
 RESULTS=${RESULTS:-results}
@@ -66,6 +72,22 @@ for seq in $SEQS; do
 done
 for v in "${variants[@]}"; do add euroc configs/euroc.yaml "$EUROC_ROOT" "" "${v%%|*}" "${v#*|}"; done
 
+if [ "$RQ3" = 1 ]; then
+  perturbations=("clean|" "pitch0.05|[0.05,0,0]" "pitch0.1|[0.1,0,0]" "yaw0.05|[0,0.05,0]" "yaw0.1|[0,0.1,0]" "yaw0.25|[0,0.25,0]" "roll0.1|[0,0,0.1]")
+  rq3_args() {  # mode rotation
+    local a="--set odometry.rig_mode=$1 --set odometry.rigidity_monitor_interval=5 --set stereo_frontend.epipolar_tolerance_px=3"
+    [ -n "$2" ] && a="$a --set rig_perturbation.rotation_deg=$2"
+    echo "$a"
+  }
+  for mode in rigid independent averaged; do
+    for p in "${perturbations[@]}"; do
+      name="rq3_${mode}_${p%%|*}"
+      for seq in $RQ3_SEQS; do add "kitti_$seq" configs/kitti.yaml "$KITTI_ROOT" "--sequence $seq" "$name" "$(rq3_args "$mode" "${p#*|}")"; done
+      add euroc configs/euroc.yaml "$EUROC_ROOT" "" "$name" "$(rq3_args "$mode" "${p#*|}")"
+    done
+  done
+fi
+
 printf '%s\0' "${commands[@]}" | xargs -0 -P "$JOBS" -I{} bash -c '{} && echo "done: {}" | cut -c1-160 || echo "FAILED: {}" | cut -c1-200'
 
 # Paired statistics (KITTI sequences pooled; EuRoC separately).
@@ -97,4 +119,17 @@ compare ba_gtsam ba_gtsam_prior
 uv run python scripts/compare_runs.py --a $(kitti_runs loop_thumb) --b $(kitti_runs loop_thumb) --trajectory trajectory.tum \
   --trajectory-b trajectory_loop.tum --label-a causal --label-b loop_smoothed --kitti-poses "$KITTI_ROOT/poses" \
   --out "$RESULTS/stats/kitti_loop_causal_vs_smoothed.json" || true
+if [ "$RQ3" = 1 ]; then  # RQ3: per perturbation, independent and averaged against the rigid rig.
+  rq3_runs() { for seq in $RQ3_SEQS; do printf '%s ' "$(ls -d "$RESULTS"/kitti_"$seq"/"$1" 2>/dev/null)"; done; }
+  for p in clean pitch0.05 pitch0.1 yaw0.05 yaw0.1 yaw0.25 roll0.1; do
+    for mode in independent averaged; do
+      # shellcheck disable=SC2046
+      uv run python scripts/compare_runs.py --a $(rq3_runs "rq3_rigid_$p") --b $(rq3_runs "rq3_${mode}_$p") --label-a "rigid $p" \
+        --label-b "$mode $p" --kitti-poses "$KITTI_ROOT/poses" --out "$RESULTS/stats/rq3_${mode}_vs_rigid_$p.json" || true
+    done
+  done
+fi
 echo "Statistics in $RESULTS/stats/"
+uv run python scripts/make_tables.py --results "$RESULTS" --kitti-poses "$KITTI_ROOT/poses" \
+  --metrics ate_rmse_m kitti_t_rel_pct rpe_1s_trans_rmse_m mean_nees rigidity_alarm_fraction mean_extrinsic_dev_rot_deg
+echo "Tables in $RESULTS/tables/"

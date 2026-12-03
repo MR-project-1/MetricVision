@@ -314,3 +314,69 @@ def test_pose_inflation_adds_pose_uncertainty() -> None:
     assert ok.any()
     assert np.all(np.linalg.eigvalsh(extra[ok]) > -1e-12)  # PSD.
     assert np.all(np.trace(extra[ok], axis1=1, axis2=2) >= 3e-4 - 1e-9)  # At least the translation part.
+
+
+# ----------------------------------------------------------------------------- RQ3: rig perturbation and rigidity alarm
+def _perturbed_run(tmp_path: Path, name: str, perturbation: dict, frames: int = 30, **odometry) -> object:  # noqa: ANN001
+    """Sparse run on the synthetic sequence with a rig perturbation."""
+    config = replace(
+        _config("orb", tmp_path),
+        pipeline="sparse",
+        max_frames=frames,
+        odometry=OdometryConfig(pnp=PnPConfig(refine="lm"), sparse_point_anchor="fused", **odometry),
+        run_name=name,
+        rig_perturbation=perturbation,
+    )
+    if frames > 30:
+        config = replace(config, dataset=replace(config.dataset, params={**config.dataset.params, "num_frames": frames}))
+    return ExperimentRunner(config).run(show_progress=False)
+
+
+def test_rotation_perturbation_warps_right_image_only() -> None:
+    """A pure right-camera rotation is a homography of the right image; the left image and calibration stay."""
+    from metricvision.datasets.perturbation import PerturbedRigDataset
+
+    base = SyntheticPlaneDataset(num_frames=3)
+    pert = PerturbedRigDataset(base, rotation_deg=(0.2, 0.0, 0.0), baseline_scale=1.02)
+    a, b = base.load_frame(1), pert.load_frame(1)
+    assert np.array_equal(a.left, b.left) and not np.array_equal(a.right, b.right)
+    assert abs(pert.camera.baseline - 1.02 * base.camera.baseline) < 1e-12 and pert.camera.fx == base.camera.fx
+    shift = (pert.homography @ np.array([base.camera.cx, base.camera.cy, 1.0]))[1]
+    assert abs(abs(shift / 1.0 - base.camera.cy) - base.camera.fy * np.radians(0.2)) < 0.01  # Pitch: rows move by fy * rx.
+    assert len(pert) == len(base) and pert.tag == base.tag
+
+
+def test_rigidity_alarm_detects_pitch_roll_and_yaw(tmp_path: Path) -> None:
+    """Clean rig: no alarm. Pitch / roll: row monitor fires. Yaw: only the implied-extrinsic monitor fires."""
+    clean = _perturbed_run(tmp_path, "clean", {}, rigidity_monitor_interval=1)
+    assert clean.rigidity_alarm_fraction == 0.0 and clean.first_rigidity_alarm_frame == -1
+    pitch = _perturbed_run(tmp_path, "pitch", {"rotation_deg": [0.1, 0.0, 0.0]})
+    assert abs(abs(pitch.median_vertical_offset_px) - 450.0 * np.radians(0.1)) < 0.15 and pitch.rigidity_alarm_fraction > 0.5
+    roll = _perturbed_run(tmp_path, "roll", {"rotation_deg": [0.0, 0.0, 0.3]})
+    assert abs(roll.median_vertical_tilt_px) > 1.0 and roll.rigidity_alarm_fraction > 0.5
+    yaw_blind = _perturbed_run(tmp_path, "yaw_blind", {"rotation_deg": [0.0, 0.3, 0.0]})
+    yaw = _perturbed_run(tmp_path, "yaw", {"rotation_deg": [0.0, 0.3, 0.0]}, rigidity_monitor_interval=1)
+    assert yaw_blind.rigidity_alarm_fraction == 0.0  # Rows stay aligned.
+    assert yaw.rigidity_alarm_fraction > 0.5 and abs(yaw.mean_extrinsic_dev_rot_deg - 0.3) < 0.15
+    assert yaw.errors.ate_rmse_m == pytest.approx(yaw_blind.errors.ate_rmse_m)  # Monitoring never changes the output.
+    assert yaw.errors.ate_rmse_m > 20 * clean.errors.ate_rmse_m  # The rigid rig is hurt by the wrong extrinsic.
+
+
+def test_rigidity_alarm_fires_after_mid_run_onset(tmp_path: Path) -> None:
+    """A mount knocked at frame 20 raises the alarm within about half a window afterwards."""
+    run = _perturbed_run(tmp_path, "onset", {"rotation_deg": [0.1, 0.0, 0.0], "onset_frame": 20}, frames=60, rigidity_alarm_window=20)
+    assert 20 < run.first_rigidity_alarm_frame <= 35
+
+
+def test_make_tables_collects_runs(tmp_path: Path) -> None:
+    """make_tables.py writes the run table, pivots and reads config.yaml (perturbation column)."""
+    import subprocess
+
+    _perturbed_run(tmp_path, "a", {})
+    _perturbed_run(tmp_path, "b", {"baseline_scale": 1.01})
+    script = Path(__file__).parents[1] / "scripts" / "make_tables.py"
+    env = {**__import__("os").environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")}
+    subprocess.run([sys.executable, str(script), "--results", str(tmp_path)], check=True, env=env, capture_output=True)
+    text = (tmp_path / "tables" / "runs.md").read_text()
+    assert "baseline_scale=1.01" in text and "| synthetic | a |" in text
+    assert (tmp_path / "tables" / "pivot_ate_rmse_m.tex").exists() and (tmp_path / "tables" / "runs.csv").exists()

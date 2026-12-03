@@ -160,3 +160,21 @@ def se3_exp(xi: FloatArray) -> FloatArray:
         rotation = np.eye(3) + a * phi_hat + b * phi_hat @ phi_hat  # Rodrigues rotation.
         v_matrix = np.eye(3) + b * phi_hat + c * phi_hat @ phi_hat  # Left Jacobian of SO(3).
     return make_pose(rotation, v_matrix @ rho)  # [[R, V rho], [0, 1]].
+
+
+def scale_motion(motion: FloatArray, factor: float) -> FloatArray:
+    """Scale a relative motion: rotation angle (about the same axis) and translation by ``factor``.
+
+    Used to let the constant-velocity model decay while tracking is lost, instead of extrapolating a motion forever.
+
+    Args:
+        motion: (4, 4) relative pose T_prev_cur.
+        factor: 0 = no motion, 1 = unchanged.
+
+    Returns:
+        The scaled (4, 4) motion.
+    """
+    from scipy.spatial.transform import Rotation  # Local: keeps this module's import light.
+
+    rotvec = Rotation.from_matrix(motion[:3, :3]).as_rotvec() * factor  # Same axis, scaled angle.
+    return make_pose(Rotation.from_rotvec(rotvec).as_matrix(), np.asarray(motion[:3, 3] * factor, dtype=np.float64))

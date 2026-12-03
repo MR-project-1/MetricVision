@@ -32,6 +32,10 @@ class FrameStats:
         extrinsic_dev_trans_m: ``rig_mode`` independent/averaged: translation deviation of the extrinsic implied by
             the two independently estimated camera poses from the calibrated one (NaN in rigid mode).
         extrinsic_dev_rot_deg: The same for rotation, in degrees.
+        vertical_offset_px: Row offset of the stereo pairs (robust line fit v_l - v_r = a + b (u - cx): a), pitch cue.
+        vertical_tilt_px: Row tilt of that fit at the image edge (b * width / 2), roll cue.
+        rigidity_alarm: The running medians of the row offset/tilt or of the implied-extrinsic rotation deviation
+            exceed their thresholds: the rig probably no longer matches its calibration.
         loop_closed: A loop closure was accepted at this frame.
         pose_covariance: Flattened 6x6 covariance of the frame-to-frame pose estimate (left perturbation of
             T_cam,world, [rho, phi]); empty when unavailable. Used for consistency (NEES) evaluation.
@@ -58,6 +62,9 @@ class FrameStats:
     vertical_disparity_mad_px: float = float("nan")  # Its spread.
     extrinsic_dev_trans_m: float = float("nan")  # Implied-extrinsic deviation (RQ1).
     extrinsic_dev_rot_deg: float = float("nan")  # Implied-extrinsic deviation (RQ1).
+    vertical_offset_px: float = float("nan")  # Pitch cue.
+    vertical_tilt_px: float = float("nan")  # Roll cue.
+    rigidity_alarm: bool = False  # RQ3 alarm.
     loop_closed: bool = False  # Loop-closure event.
     pose_covariance: tuple[float, ...] = ()  # 36 values or empty.
 

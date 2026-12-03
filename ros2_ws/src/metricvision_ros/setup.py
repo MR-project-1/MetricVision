@@ -23,5 +23,11 @@ setup(
     maintainer_email="noreply@example.com",
     description="ROS 2 launch and runtime wrapper for MetricVision stereo VO",
     license="MIT",
-    entry_points={"console_scripts": [f"vo_node = {PACKAGE}.launcher:main", f"vo_plot = {PACKAGE}.launcher:plot_main"]},
+    entry_points={
+        "console_scripts": [
+            f"vo_node = {PACKAGE}.launcher:main",
+            f"vo_plot = {PACKAGE}.launcher:plot_main",
+            f"vo_dashboard = {PACKAGE}.launcher:dashboard_main",
+        ]
+    },
 )

@@ -9,6 +9,7 @@ from pathlib import Path  # Output paths.
 from typing import Any  # Loosely typed summary values.
 
 import numpy as np  # Aggregate statistics.
+import yaml  # Run config dump.
 from tqdm import tqdm  # Progress bar.
 
 from metricvision.backend.odometry import StereoVisualOdometry  # Dense keyframe VO pipeline.
@@ -23,6 +24,19 @@ from metricvision.evaluation.consistency import frame_to_frame_nees, window_nees
 from metricvision.evaluation.trajectory_metrics import TrajectoryErrors, evaluate_trajectory  # Accuracy metrics.
 from metricvision.evaluation.writers import write_json, write_kitti, write_rows_csv, write_tum  # Output writers.
 from metricvision.frontend import MATCHERS, STEREO_FRONTENDS  # Front-end registries (import registers them).
+
+
+def _finite_median(values: Sequence[float]) -> float:
+    """Median of the finite values, or NaN if there are none.
+
+    Args:
+        values: Numbers that may include NaN.
+
+    Returns:
+        Median of finite entries.
+    """
+    finite = [v for v in values if math.isfinite(v)]
+    return float(np.median(finite)) if finite else float("nan")
 
 
 def _finite_mean(values: Sequence[float]) -> float:
@@ -68,6 +82,10 @@ class RunSummary:
         mean_vertical_disparity_px: Mean per-frame median |v_l - v_r| (rectification / extrinsic drift monitor).
         mean_extrinsic_dev_trans_m: Mean implied-extrinsic translation deviation (``rig_mode`` independent/averaged).
         mean_extrinsic_dev_rot_deg: Mean implied-extrinsic rotation deviation.
+        median_vertical_offset_px: Median row offset of the stereo pairs (pitch cue).
+        median_vertical_tilt_px: Median row tilt at the image edge (roll cue).
+        rigidity_alarm_fraction: Fraction of tracked frames with the rigidity alarm raised.
+        first_rigidity_alarm_frame: First frame with the alarm (-1 if never).
         ba_consistency: NEES of the bundle-adjusted windows (newest keyframe relative to the fixed oldest one).
         estimated_path_length_m: Length of the estimated path (no ground truth needed).
         loop_closure_error_m: Distance between the last and the first estimated position: the drift of sequences
@@ -100,6 +118,10 @@ class RunSummary:
     mean_vertical_disparity_px: float = float("nan")  # Rectification monitor.
     mean_extrinsic_dev_trans_m: float = float("nan")  # RQ1.
     mean_extrinsic_dev_rot_deg: float = float("nan")  # RQ1.
+    median_vertical_offset_px: float = float("nan")  # RQ3 monitor.
+    median_vertical_tilt_px: float = float("nan")  # RQ3 monitor.
+    rigidity_alarm_fraction: float = 0.0  # RQ3 alarm.
+    first_rigidity_alarm_frame: int = -1  # RQ3 alarm onset.
     ba_consistency: dict[str, float | int] | None = None  # Window NEES.
     estimated_path_length_m: float = float("nan")  # Distance travelled (estimate).
     loop_closure_error_m: float = float("nan")  # Return-to-start error.
@@ -158,6 +180,10 @@ class RunSummary:
             mean_vertical_disparity_px=_finite_mean([s.vertical_disparity_px for s in tracked]),
             mean_extrinsic_dev_trans_m=_finite_mean([s.extrinsic_dev_trans_m for s in tracked]),
             mean_extrinsic_dev_rot_deg=_finite_mean([s.extrinsic_dev_rot_deg for s in tracked]),
+            median_vertical_offset_px=_finite_median([s.vertical_offset_px for s in tracked]),
+            median_vertical_tilt_px=_finite_median([s.vertical_tilt_px for s in tracked]),
+            rigidity_alarm_fraction=float(np.mean([s.rigidity_alarm for s in tracked])) if tracked else 0.0,
+            first_rigidity_alarm_frame=next((s.frame_index for s in stats if s.rigidity_alarm), -1),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -200,6 +226,10 @@ class ExperimentRunner:
         """
         self._config = config  # Settings.
         self._dataset: StereoDataset = DATASETS.create(config.dataset.name, **config.dataset.params)  # Data source.
+        if config.rig_perturbation:  # RQ3: the physical rig no longer matches its calibration.
+            from metricvision.datasets.perturbation import PerturbedRigDataset  # noqa: PLC0415
+
+            self._dataset = PerturbedRigDataset(self._dataset, **config.rig_perturbation)
         self._odometry = build_odometry(config, self._dataset.camera)  # VO pipeline.
 
     @property
@@ -284,4 +314,7 @@ class ExperimentRunner:
             write_tum(reference, output_dir / "reference.tum")
         write_rows_csv([s.to_dict() for s in stats], output_dir / "frame_stats.csv")  # Per-frame data for plots.
         write_json(summary.to_dict(), output_dir / "summary.json")  # Aggregates.
+        config_data = self._config.to_dict()  # Exact settings of this run (reproducibility, make_tables.py).
+        config_data["output_dir"] = str(config_data["output_dir"])
+        (output_dir / "config.yaml").write_text(yaml.safe_dump(config_data, sort_keys=False))
         return summary  # Also returned for programmatic use (tests, sweeps).

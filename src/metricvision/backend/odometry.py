@@ -10,7 +10,7 @@ import numpy as np  # Array maths.
 from metricvision.backend.keyframe import KeyframeConfig, KeyframePolicy  # Keyframe selection.
 from metricvision.backend.pose import PnPConfig, PnPPoseEstimator, PoseEstimate  # Robust pose estimation.
 from metricvision.backend.stats import FrameStats  # Per-frame measurements.
-from metricvision.core.geometry import invert_pose, orthonormalize_pose  # Rigid inverse, SO(3) projection.
+from metricvision.core.geometry import invert_pose, orthonormalize_pose, scale_motion  # Rigid inverse, SO(3) projection, decay.
 from metricvision.core.stereo import triangulation_covariance  # Depth uncertainty for the LM weighting.
 from metricvision.core.types import (  # Shared types.
     BoolArray,
@@ -71,6 +71,14 @@ class OdometryConfig:
         anchor_pose_inflation: Sparse pipeline, birth/fused anchors: add the observing camera's pose uncertainty
             (LM covariance) to every new triangulation in the world frame, so repeated fusion does not make landmarks
             over-confident (the triangulation covariance alone treats the pose as exact).
+        rigidity_monitor_interval: Sparse pipeline (RQ3): in ``rigid`` mode, also estimate the left and right poses
+            independently every this many frames (0 = off) to measure the implied extrinsic, without changing the
+            output. In the other rig modes it is measured every frame anyway.
+        rigidity_alarm_vdisp_px: Rigidity alarm: running median of the row offset or of the roll-induced row tilt
+            (at the image edge) of the stereo pairs above this, in pixels (pitch / roll of the right camera).
+        rigidity_alarm_rot_deg: Rigidity alarm: running median of the implied-extrinsic rotation deviation above
+            this, in degrees (any axis, including yaw, which the row checks cannot see).
+        rigidity_alarm_window: Frames in the running medians.
     """
 
     pnp: PnPConfig = field(default_factory=PnPConfig)  # PnP settings.
@@ -98,6 +106,10 @@ class OdometryConfig:
     loop: dict[str, Any] = field(default_factory=dict)  # LoopClosureConfig fields.
     max_depth_baselines: float = 0.0  # Depth gate (0 = off).
     anchor_pose_inflation: bool = False  # Pose uncertainty into new point observations.
+    rigidity_monitor_interval: int = 0  # Implied-extrinsic check in rigid mode (0 = off).
+    rigidity_alarm_vdisp_px: float = 0.5  # Row offset / tilt alarm threshold.
+    rigidity_alarm_rot_deg: float = 0.1  # Implied-extrinsic rotation alarm threshold.
+    rigidity_alarm_window: int = 30  # Running-median length.
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any] | None) -> OdometryConfig:
@@ -366,7 +378,9 @@ class StereoVisualOdometry:
         else:  # Tracking failure.
             pose = orthonormalize_pose(predicted_pose)  # Coast on the motion model. Re-orthonormalised so long coasts stay on SO(3).
             self._num_failures += 1  # Count the failure.
-        self._velocity = invert_pose(self._last_pose) @ pose  # Update the motion model (unchanged on failure).
+        self._velocity = invert_pose(self._last_pose) @ pose  # Update the motion model.
+        if not estimate.success:  # Lost: halve the coasting motion per failed frame, so a long loss holds still.
+            self._velocity = scale_motion(self._velocity, 0.5)
         self._last_pose = pose  # Remember for the next prediction.
 
         frames_since = frame.index - keyframe.frame_index  # Keyframe age.

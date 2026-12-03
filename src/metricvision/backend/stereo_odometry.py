@@ -38,7 +38,14 @@ from metricvision.backend.odometry import OdometryConfig, TrackingResult  # Shar
 from metricvision.backend.pose import PnPPoseEstimator, PoseEstimate  # PnP + RANSAC (+ LM).
 from metricvision.backend.stats import FrameStats  # Per-frame measurements.
 from metricvision.backend.window_ba import WindowBAConfig  # BA settings.
-from metricvision.core.geometry import invert_pose, make_pose, orthonormalize_pose, rotation_angle_deg, se3_exp  # Pose helpers.
+from metricvision.core.geometry import (  # Pose helpers.
+    invert_pose,
+    make_pose,
+    orthonormalize_pose,
+    rotation_angle_deg,
+    scale_motion,
+    se3_exp,
+)
 from metricvision.core.stereo import triangulate_rectified, triangulation_covariance  # Sparse triangulation.
 from metricvision.core.types import (  # Shared types.
     BoolArray,
@@ -211,6 +218,9 @@ class SparseStereoOdometry:
         self._dynamic_mask: BoolArray | None = None  # Movable-object mask of the current frame.
         self._vo_trajectory = Trajectory()  # Uncorrected VO poses (differs from the output with loop closure).
         self._pose_cov: FloatArray | None = None  # LM covariance of the current pose (pose inflation).
+        self._rig_offsets: list[float] = []  # Rigidity monitor buffers.
+        self._rig_tilts: list[float] = []
+        self._rig_rotations: list[float] = []
         self._ba_records: list[tuple[int, int, FloatArray, FloatArray, FloatArray]] = []  # Bundle-adjusted window records.
         self._frame_indices: list[int] = []  # Frame number per trajectory entry.
         if self._loop is not None:
@@ -248,7 +258,9 @@ class SparseStereoOdometry:
         Returns:
             The estimate to use, and the translation (m) / rotation (deg) deviation of the implied extrinsic.
         """
-        if self._config.rig_mode == "rigid":
+        interval = self._config.rigidity_monitor_interval
+        monitor = interval > 0 and len(self._vo_trajectory) % interval == 0  # Rigid mode: occasional check only.
+        if self._config.rig_mode == "rigid" and not monitor:
             return rigid, float("nan"), float("nan")
         right_from_left = make_pose(np.eye(3), np.array([-self._camera.baseline, 0.0, 0.0]))  # Calibrated extrinsic T_R,L.
         cov = covariances if self._config.lm_covariance_weighting else None
@@ -259,6 +271,8 @@ class SparseStereoOdometry:
         implied = right.camera_from_reference @ invert_pose(left.camera_from_reference)  # Implied T_R,L.
         deviation = implied @ invert_pose(right_from_left)
         dev_t, dev_r = float(np.linalg.norm(deviation[:3, 3])), rotation_angle_deg(deviation[:3, :3])
+        if self._config.rig_mode == "rigid":  # Monitor only: the output stays the rigid estimate.
+            return rigid, dev_t, dev_r
         if self._config.rig_mode == "independent":
             return left, dev_t, dev_r
         from_right = invert_pose(right_from_left) @ right.camera_from_reference  # Left pose implied by the right camera.
@@ -271,6 +285,48 @@ class SparseStereoOdometry:
         other = right.refined_inlier_mask if right.refined_inlier_mask is not None else right.inlier_mask
         mask = both & other if (both & other).sum() >= self._config.pnp.min_inliers else both
         return replace(left, camera_from_reference=averaged, refined_inlier_mask=mask, covariance=None), dev_t, dev_r
+
+    def _rigidity_check(self, u_left: FloatArray, vdisp: FloatArray, dev_rot_deg: float) -> tuple[float, float, bool]:
+        """Rigidity monitor: row offset / tilt of the stereo pairs and implied-extrinsic rotation, with running medians.
+
+        A rotation of the right camera about x (pitch) offsets every row by about fy * rx; about z (roll) tilts the
+        rows, by about rz * (u - cx); about y (yaw) leaves the rows aligned and biases the disparity instead, which
+        only the implied extrinsic (independent left/right poses) reveals.
+
+        Args:
+            u_left: (N,) left columns of the tracked pairs.
+            vdisp: (N,) v_left - v_right.
+            dev_rot_deg: Implied-extrinsic rotation deviation of this frame (NaN when not measured).
+
+        Returns:
+            Row offset (px), row tilt at the image edge (px) and the alarm flag.
+        """
+        offset, tilt = float("nan"), float("nan")
+        if vdisp.size >= 20:
+            x = u_left - self._camera.cx
+            a = np.column_stack([np.ones_like(x), x])
+            keep = np.ones(vdisp.size, dtype=bool)
+            for _ in range(2):  # Least squares, then refit without the worst residuals.
+                coef, *_ = np.linalg.lstsq(a[keep], vdisp[keep], rcond=None)
+                residual = np.abs(vdisp - a @ coef)
+                keep = residual <= max(3.0 * np.median(residual), 0.1)
+            offset, tilt = float(coef[0]), float(coef[1] * self._camera.width / 2.0)
+        self._rig_offsets.append(offset)
+        self._rig_tilts.append(tilt)
+        self._rig_rotations.append(dev_rot_deg)
+        window = self._config.rigidity_alarm_window
+        for buffer in (self._rig_offsets, self._rig_tilts, self._rig_rotations):
+            del buffer[:-window]
+
+        def running(values: list[float]) -> float:
+            finite = [abs(v) for v in values if np.isfinite(v)]
+            return float(np.median(finite)) if len(finite) >= max(3, window // 3) else 0.0
+
+        alarm = bool(
+            max(running(self._rig_offsets), running(self._rig_tilts)) > self._config.rigidity_alarm_vdisp_px
+            or running(self._rig_rotations) > self._config.rigidity_alarm_rot_deg
+        )
+        return offset, tilt, alarm
 
     def _new_window(self) -> KeyframeWindow | None:
         """Create an empty keyframe window, or None when windowed BA is disabled.
@@ -520,6 +576,7 @@ class SparseStereoOdometry:
         vdisp = observed.left[:, 1].astype(np.float64) - observed.right[:, 1].astype(np.float64)  # Rectification monitor.
         vdisp_med = float(np.median(np.abs(vdisp))) if vdisp.size else float("nan")
         vdisp_mad = float(np.median(np.abs(vdisp - np.median(vdisp)))) if vdisp.size else float("nan")
+        v_offset, v_tilt, alarm = self._rigidity_check(observed.left[:, 0].astype(np.float64), vdisp, dev_r)  # RQ3 alarm.
 
         if estimate.success:  # Pose found.
             pose = invert_pose(estimate.camera_from_reference)  # T_world_cur.
@@ -558,7 +615,9 @@ class SparseStereoOdometry:
             if refined is not None:  # Output the BA pose for this keyframe.
                 pose = refined  # Refined T_world,cam.
         self._velocity = invert_pose(previous_pose) @ pose  # Update the motion model.
-        self._last_pose = pose  # Remember.
+        if not estimate.success:  # Lost: let the coasting motion decay (halved per failed frame), so a long loss holds
+            self._velocity = scale_motion(self._velocity, 0.5)  # still instead of running away, and the prediction-seeded
+        self._last_pose = pose  # tracking (KLT seeds, learned prediction gate) can lock on again.
         self._previous = (frame.left, frame.right)  # Advance.
         total_ms = _elapsed_ms(start)  # Stop before measurement-only work.
 
@@ -595,6 +654,9 @@ class SparseStereoOdometry:
             vertical_disparity_mad_px=vdisp_mad,
             extrinsic_dev_trans_m=dev_t,
             extrinsic_dev_rot_deg=dev_r,
+            vertical_offset_px=v_offset,
+            vertical_tilt_px=v_tilt,
+            rigidity_alarm=alarm,
             loop_closed=loop_closed,
             pose_covariance=() if covariance is None else tuple(float(x) for x in covariance.ravel()),
         )

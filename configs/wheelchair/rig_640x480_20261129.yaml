@@ -1,0 +1,35 @@
+# Wheelchair stereo rig for the 2026-11-29 bags (rosbags_all/), RealSense colour 640x480.
+# k_*/d_*: camera_info factory intrinsics (640x480). left = /cam1, right = /cam2.
+# right_from_left: rotation + baseline direction fitted to still frames of run_static_1 (Sampson RMS 0.28 px;
+#   16 synchronised pairs agree within 0.05 deg, rows aligned to 0.3 px), confirmed on run_human_short.
+#   |baseline| = 0.4416 m from MC-Calib 2026-11-29 (mc_calib_1280x720_20261129.yaml, 0.34 px). Its ROTATION does not
+#   fit the images: cam2 looks down ~15 deg relative to cam1 (raw images: the scene sits ~106 px higher in cam2), the
+#   MC-Calib result has 0.7 deg; with it the rows stay 122 px apart. The cameras did not move after the calibration,
+#   so the MC-Calib rotation itself is off (check its input: simultaneous images, board seen by both, camera order).
+# body_from_left: hand-eye fit to the lidar (/Odometry) on run_static_1, 1-s relative motions of the classical and
+#   learned runs (they agree within 0.3 deg): rotation corrected by (-1.0, 4.5, 8.3) deg vs rig_640x480_live.yaml
+#   x, y = 0.571, 0.279 m (mean of the two fits, +-5 cm). z kept.
+width: 640
+height: 480
+k_left:
+- [385.958251953125, 0.0, 324.7415771484375]
+- [0.0, 384.9259033203125, 241.58200073242188]
+- [0.0, 0.0, 1.0]
+d_left: [-0.05550634488463402, 0.07052703201770782, -0.0010663368739187717, -0.0004631154879461974,
+  -0.0231263916939497]
+k_right:
+- [387.5204162597656, 0.0, 321.1673583984375]
+- [0.0, 387.087646484375, 246.2705078125]
+- [0.0, 0.0, 1.0]
+d_right: [-0.05566002056002617, 0.06759800016880035, -0.0005363934324122965, 4.0313439967576414e-05,
+  -0.02225547656416893]
+right_from_left:
+- [0.9900174086750043, 0.1132049375807164, -0.08396530609588353, -0.43971777325012396]
+- [-0.1310213981709122, 0.9587612236490297, -0.25221084284454226, 0.04026699878441024]
+- [0.05195116689515834, 0.26069437687522373, 0.9640225713767651, -0.00020982154694633318]
+- [0.0, 0.0, 0.0, 1.0]
+body_from_left:
+- [0.05019536992435164, 0.04430871553007698, 0.9977560636579623, 0.571]
+- [-0.9986558576968014, -0.010695940546167348, 0.050715626228000577, 0.279]
+- [0.012919083791929797, -0.9989606271439866, 0.04371227161872887, 0.489]
+- [0.0, 0.0, 0.0, 1.0]

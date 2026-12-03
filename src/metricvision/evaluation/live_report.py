@@ -6,6 +6,8 @@ A run folder (written by the live node, see ``metricvision.ros.vo_node``)::
         report.html          <- open this: summary, notes, video, interactive charts (works offline)
         summary.md           headline numbers and notes as text
         video.webm           the VO debug view (keypoints, stereo matches, map, numbers), ~5 fps
+        dashboard.webm       the dashboard window (people mask, depth heat map, VO view, paths), ~5 fps
+        depth.webm           stereo depth heat map (near = red); people_mask.webm: masked people in red
         run_info.yaml        settings, calibration, topics, frame counts, git commit, stereo self-calibration
         plots/               trajectory_topdown.png, position_heading.png, difference.png, tracking.png
         data/                vo.tum, lidar.tum, odom.tum (raw), lidar_at_vo.tum, odom_at_vo.tum (at the VO stamps,
@@ -194,6 +196,19 @@ def _frames(data: Path) -> FloatArray | None:
 
 
 _COLOURS = {"vo": "#1f7ae0", "vo2": "#8e44ad", "lidar": "#e07b00", "wheel": "#1a9b55", "err": "#d6453d"}
+# One colour per live approach, shared by rviz2 (vo.rviz), the graph window (vo_plot.py) and report.html.
+APPROACH_COLOURS = {
+    "classical": "#1f7ae0",  # Blue.
+    "learned": "#8e44ad",  # Purple.
+    "aliked": "#00a3a3",  # Teal.
+    "superpoint": "#c2185b",  # Magenta.
+    "mast3r": "#a0522d",  # Sienna.
+}
+
+
+def approach_colour(name: str) -> str:
+    """Plot colour of a live approach (grey for unknown names)."""
+    return APPROACH_COLOURS.get(name, "#7f8c8d")
 
 
 def _plots(
@@ -217,11 +232,13 @@ def _plots(
     first_inv = invert_pose(vo.poses[0])
     vo_p = np.array([first_inv @ p for p in vo.poses])
     vo_t = np.asarray(vo.timestamps) - t0
+    colours = dict(_COLOURS, vo=approach_colour(main_name))
     series = [(f"Stereo VO {main_name}", "vo", vo_t, vo_p)]
     for name, trajectory in extra or []:
         if len(trajectory):
             inv = invert_pose(trajectory.poses[0])
-            series.append((f"Stereo VO {name}", "vo2", np.asarray(trajectory.timestamps) - t0, np.array([inv @ p for p in trajectory.poses])))
+            colours[f"vo_{name}"] = approach_colour(name)
+            series.append((f"Stereo VO {name}", f"vo_{name}", np.asarray(trajectory.timestamps) - t0, np.array([inv @ p for p in trajectory.poses])))
     n_vo = len(series)
     series += [(label, key, np.asarray(at.timestamps) - t0, np.array(at.poses)) for key, label, _, at in refs if len(at)]
     title = f"Run {folder.name}"
@@ -235,11 +252,11 @@ def _plots(
         ax.plot(
             poses[:, 0, 3],
             poses[:, 1, 3],
-            color=_COLOURS[key],
+            color=colours[key],
             lw=1.6 if key.startswith("vo") else 2.4,
             label=f"{name} ({_path_length(poses[:, :2, 3]):.2f} m)",
         )
-        ax.plot(poses[-1, 0, 3], poses[-1, 1, 3], "o", mfc="none", color=_COLOURS[key])
+        ax.plot(poses[-1, 0, 3], poses[-1, 1, 3], "o", mfc="none", color=colours[key])
     ax.plot(0, 0, "ko", label="start")
     ax.set(title=f"{title}: top-down path (all anchored at the first VO frame)", xlabel="x [m]", ylabel="y [m]")
     ax.axis("equal")
@@ -253,9 +270,9 @@ def _plots(
     fig, axes = plt.subplots(3, 1, figsize=(10, 8), sharex=True)
     for name, key, t, poses in series[::-1]:
         lw = 1.4 if key.startswith("vo") else 2.2
-        axes[0].plot(t, poses[:, 0, 3], color=_COLOURS[key], lw=lw, label=name)
-        axes[1].plot(t, poses[:, 1, 3], color=_COLOURS[key], lw=lw)
-        axes[2].plot(t, yaw(poses), color=_COLOURS[key], lw=lw)
+        axes[0].plot(t, poses[:, 0, 3], color=colours[key], lw=lw, label=name)
+        axes[1].plot(t, poses[:, 1, 3], color=colours[key], lw=lw)
+        axes[2].plot(t, yaw(poses), color=colours[key], lw=lw)
     for a, lab in zip(axes, ("x [m]", "y [m]", "heading [deg]"), strict=True):
         a.set_ylabel(lab)
         a.grid(alpha=0.3)

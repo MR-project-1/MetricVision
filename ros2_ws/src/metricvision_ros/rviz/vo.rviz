@@ -53,6 +53,39 @@ Visualization Manager:
       Color: 160; 90; 220
       Line Style: Billboards
       Line Width: 0.05
+    - Class: rviz_default_plugins/Path
+      Name: Stereo VO ALIKED+LightGlue, dense (teal) path
+      Enabled: true
+      Topic:
+        Value: /vo_aliked/path
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+        Depth: 5
+      Color: 0; 163; 163
+      Line Style: Billboards
+      Line Width: 0.05
+    - Class: rviz_default_plugins/Path
+      Name: Stereo VO SuperPoint+LightGlue cvg, dense (magenta) path
+      Enabled: true
+      Topic:
+        Value: /vo_superpoint/path
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+        Depth: 5
+      Color: 194; 24; 91
+      Line Style: Billboards
+      Line Width: 0.05
+    - Class: rviz_default_plugins/Path
+      Name: Stereo VO MASt3R, dense (sienna) path
+      Enabled: true
+      Topic:
+        Value: /vo_mast3r/path
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+        Depth: 5
+      Color: 160; 82; 45
+      Line Style: Billboards
+      Line Width: 0.05
     - Class: rviz_default_plugins/Odometry
       Name: Stereo VO learned pose (purple arrow)
       Enabled: true

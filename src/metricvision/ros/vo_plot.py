@@ -1,4 +1,4 @@
-"""Live comparison graph next to rviz2: wheel odometry, lidar odometry, classical VO and learned VO, with save buttons.
+"""Live comparison graph next to rviz2: wheel odometry, lidar odometry and every VO approach, with save buttons.
 
 A small window (matplotlib in Tk) that subscribes to the anchored paths published by ``vo_node`` and redraws twice a
 second:
@@ -28,12 +28,28 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from std_srvs.srv import Trigger
 
-SERIES = {  # topic: (label, colour, line width) - same colours as report.html and rviz2.
+from metricvision.evaluation.live_report import approach_colour
+
+REFERENCES = {  # topic: (label, colour, line width) - same colours as report.html and rviz2.
     "/vo/wheel_path": ("wheel odometry /odom", "#1a9b55", 2.6),
     "/vo/lidar_path": ("lidar odometry /Odometry", "#e07b00", 2.6),
-    "/vo/path": ("stereo VO classical", "#1f7ae0", 1.6),
-    "/vo_learned/path": ("stereo VO learned", "#8e44ad", 1.6),
 }
+
+
+def series_for(approaches: list[str]) -> dict[str, tuple[str, str, float]]:
+    """Topics to draw: the references, then one path per VO approach (the first one publishes /vo/path)."""
+    series = dict(REFERENCES)
+    for i, name in enumerate(approaches):
+        series["/vo/path" if i == 0 else f"/vo_{name}/path"] = (f"stereo VO {name}", approach_colour(name), 1.6)
+    return series
+
+
+SERIES = series_for(["classical", "learned"])  # The launch file's default approaches.
+
+
+def _yaw(q: Any) -> float:
+    """Heading (rad) of a geometry_msgs quaternion."""
+    return float(np.arctan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)))
 
 
 def _length(xy: np.ndarray) -> float:
@@ -53,11 +69,18 @@ def valid_part(data: np.ndarray, max_speed_mps: float = 3.0) -> tuple[np.ndarray
     return (data, None) if len(bad) == 0 else (data[: bad[0] + 1], float(data[bad[0] + 1, 2]))
 
 
-def draw(ax_map: Any, ax_err: Any, paths: dict[str, np.ndarray], history: dict[str, list[tuple[float, float]]]) -> None:
+def draw(
+    ax_map: Any,
+    ax_err: Any,
+    paths: dict[str, np.ndarray],
+    history: dict[str, list[tuple[float, float]]],
+    series: dict[str, tuple[str, str, float]] | None = None,
+) -> None:
     """Draw the comparison into two matplotlib axes (used by the window; testable without a display)."""
+    series = series or SERIES
     ax_map.clear()
     t0 = min((float(d[0, 2]) for d in paths.values() if len(d)), default=0.0)
-    for topic, (label, colour, width) in SERIES.items():
+    for topic, (label, colour, width) in series.items():
         data = paths.get(topic)
         if data is None or not len(data):
             continue
@@ -69,6 +92,11 @@ def draw(ax_map: Any, ax_err: Any, paths: dict[str, np.ndarray], history: dict[s
     ax_map.set_title("Top-down, all paths start at the first VO frame")
     ax_map.set_xlabel("x [m]")
     ax_map.set_ylabel("y [m]")
+    x0, x1 = ax_map.get_xlim()
+    y0, y1 = ax_map.get_ylim()
+    if max(x1 - x0, y1 - y0) < 1.0:  # Standing still: show 1 m around the start, not a 1e-17 m zoom.
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2  # Invisible corners widen the autoscale (fixed limits fight axis("equal")).
+        ax_map.plot([cx - 0.5, cx + 0.5], [cy - 0.5, cy + 0.5], alpha=0.0)
     ax_map.axis("equal")
     ax_map.grid(alpha=0.3)
     if paths:
@@ -76,34 +104,41 @@ def draw(ax_map: Any, ax_err: Any, paths: dict[str, np.ndarray], history: dict[s
     else:
         ax_map.text(0.5, 0.5, "waiting for /vo/path ...", transform=ax_map.transAxes, ha="center")
     ax_err.clear()
-    for topic in ("/vo/path", "/vo_learned/path"):
-        if history.get(topic):
+    for topic in series:
+        if topic not in REFERENCES and history.get(topic):
             h = np.array(history[topic])
-            ax_err.plot(h[:, 0], h[:, 1], color=SERIES[topic][1], label=SERIES[topic][0])
+            ax_err.plot(h[:, 0], h[:, 1], color=series[topic][1], label=series[topic][0])
     ax_err.set_title("Distance of the latest VO pose to the reference (lidar, else wheels)", fontsize=9)
     ax_err.set_xlabel("time [s]")
     ax_err.set_ylabel("[m]")
+    lo, hi = ax_err.get_ylim()
+    if hi - lo < 0.05:  # No difference yet: a readable 0-5 cm axis instead of a 1e-17 zoom.
+        ax_err.set_ylim(0.0, 0.05)
     ax_err.grid(alpha=0.3)
 
 
 class VOPlotNode(Node):
     """Collects the paths; the Tk thread draws them."""
 
-    def __init__(self) -> None:
-        super().__init__("metricvision_vo_plot")
+    def __init__(self, name: str = "metricvision_vo_plot") -> None:
+        super().__init__(name)
         self.output_dir = str(self.declare_parameter("output_dir", "").value)
+        approaches = [a.strip() for a in str(self.declare_parameter("approaches", "classical,learned").value).split(",") if a.strip()]
+        self.series = series_for(approaches or ["classical"])
         self.lock = threading.Lock()
-        self.paths: dict[str, np.ndarray] = {}  # topic -> (N, 3) x, y, stamp.
-        self.history: dict[str, list[tuple[float, float]]] = {t: [] for t in ("/vo/path", "/vo_learned/path")}  # (t, |diff|).
+        self.paths: dict[str, np.ndarray] = {}  # topic -> (N, 4) x, y, stamp, yaw.
+        self.history: dict[str, list[tuple[float, float]]] = {t: [] for t in self.series if t not in REFERENCES}  # (t, |diff|).
         self.t0: float | None = None
-        for topic in SERIES:
+        for topic in self.series:
             self.create_subscription(PathMsg, topic, lambda msg, topic=topic: self._on_path(topic, msg), 5)
         self.save_client = self.create_client(Trigger, "/vo/save")
 
     def _on_path(self, topic: str, msg: PathMsg) -> None:
         if not msg.poses:
             return
-        data = np.array([(p.pose.position.x, p.pose.position.y, p.header.stamp.sec + p.header.stamp.nanosec * 1e-9) for p in msg.poses])
+        data = np.array(
+            [(p.pose.position.x, p.pose.position.y, p.header.stamp.sec + p.header.stamp.nanosec * 1e-9, _yaw(p.pose.orientation)) for p in msg.poses]
+        )
         with self.lock:
             self.paths[topic] = data
             if self.t0 is None:
@@ -167,7 +202,7 @@ def main(args: list[str] | None = None) -> None:
         if not rclpy.ok():  # Ctrl+C (rclpy's SIGINT handler shut the context down): close the window.
             plt.close(fig)
             return
-        draw(ax_map, ax_err, *node.snapshot())
+        draw(ax_map, ax_err, *node.snapshot(), node.series)
         fig.canvas.draw_idle()
 
     timer = fig.canvas.new_timer(interval=500)  # Backend-neutral periodic redraw.

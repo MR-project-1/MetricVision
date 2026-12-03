@@ -65,6 +65,8 @@ class ExperimentConfig:
         run_name: Output folder name; defaults to the front-end name.
         prior_depth: Monocular depth network supplying windowed-BA depth priors (sparse pipeline, ``odometry.depth_prior``).
         dynamic_masker: Segmentation network masking movable objects (``odometry.dynamic_mask``).
+        rig_perturbation: Optional RQ3 rig perturbation (``datasets/perturbation.py``): ``rotation_deg`` [rx, ry, rz]
+            of the physical right camera, ``baseline_scale`` of the baseline the estimator is told, ``onset_frame``.
     """
 
     dataset: ComponentConfig  # Dataset selection.
@@ -78,6 +80,7 @@ class ExperimentConfig:
     prior_depth: ComponentConfig = field(default_factory=lambda: ComponentConfig("depth_anything_v2"))  # Monocular depth network for BA priors.
     dynamic_masker: ComponentConfig = field(default_factory=lambda: ComponentConfig("segformer_cityscapes"))  # Movable-object segmentation.
     run_name: str | None = None  # Output folder override.
+    rig_perturbation: dict[str, Any] = field(default_factory=dict)  # RQ3: empty = calibrated rig.
 
     def __post_init__(self) -> None:
         """Validate the pipeline name.
@@ -129,6 +132,7 @@ class ExperimentConfig:
             run_name=data.get("run_name"),  # Optional folder name.
             prior_depth=ComponentConfig.from_dict(data.get("prior_depth") or {"name": "depth_anything_v2"}),  # Prior network.
             dynamic_masker=ComponentConfig.from_dict(data.get("dynamic_masker") or {"name": "segformer_cityscapes"}),  # Masking network.
+            rig_perturbation=dict(data.get("rig_perturbation") or {}),  # RQ3 perturbation (off when empty).
         )
 
     @classmethod
@@ -288,4 +292,5 @@ class ExperimentConfig:
             "run_name": self.run_name,
             "prior_depth": component(self.prior_depth),
             "dynamic_masker": component(self.dynamic_masker),
+            "rig_perturbation": dict(self.rig_perturbation),
         }
